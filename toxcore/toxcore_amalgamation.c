@@ -859,6 +859,9 @@ int32_t decrypt_data(const uint8_t *public_key, const uint8_t *secret_key, const
  * Use if this is not a one-time communication. @ref encrypt_precompute does the
  * shared-key generation once so it does not have to be performed on every
  * encrypt/decrypt.
+ * When it fails, it either does not touch @p shared_key, or it was zeroed-out.
+ *
+ * @retval 0 on success.
  */
 non_null()
 int32_t encrypt_precompute(const uint8_t *public_key, const uint8_t *secret_key, uint8_t *shared_key);
@@ -2242,8 +2245,8 @@ typedef struct Onion_Path {
  *
  * new_path must be an empty memory location of at least Onion_Path size.
  *
- * return -1 on failure.
- * return 0 on success.
+ * @retval -1 on failure.
+ * @retval 0 on success.
  */
 non_null()
 int create_onion_path(const Random *rng, const DHT *dht, Onion_Path *new_path, const Node_format *nodes);
@@ -3379,6 +3382,26 @@ char *udp_copy_all_connected(IP_Port conn_ip_port, char *connections_report_stri
 #define ONION_DHTPK_SEND_INTERVAL 30
 #define DHT_DHTPK_SEND_INTERVAL 20
 
+/** Number of short onion DHTPK retries after the first successful send. */
+#define ONION_DHTPK_INITIAL_RETRIES 3
+
+/** Startup/recovery window for aggressive friend onion lookup (seconds). */
+#define ONION_FRIEND_STARTUP_WINDOW 30
+/** Populate interval while the startup/recovery window is active (seconds). */
+#define ONION_FRIEND_STARTUP_POPULATE_INTERVAL 1
+/** Max lookup requests per populate while few friend nodes are known. */
+#define ONION_FRIEND_STARTUP_POPULATE_FANOUT 8
+/** Friend node ping interval during the startup/recovery window (seconds). */
+#define ONION_FRIEND_STARTUP_NODE_INTERVAL 1
+/** Minimum interval between friend diagnostic DEBUG logs (seconds). */
+#define ONION_FRIEND_DIAG_LOG_INTERVAL 5
+/** Startup window for aggressive self onion announce (seconds). */
+#define ONION_SELF_STARTUP_WINDOW 20
+/** Self announce populate interval during startup (seconds). */
+#define ONION_SELF_STARTUP_POPULATE_INTERVAL 1
+/** Self announce ping interval for not-yet-stored nodes during startup (seconds). */
+#define ONION_SELF_STARTUP_NOT_ANNOUNCED_INTERVAL 1
+
 #define NUMBER_ONION_PATHS 6
 
 /**
@@ -3475,6 +3498,46 @@ int onion_delfriend(Onion_Client *onion_c, int friend_num);
  */
 non_null()
 int onion_set_friend_online(Onion_Client *onion_c, int friend_num, bool is_online);
+
+/** @brief Internal diagnostics for a friend's onion lookup / DHTPK state.
+ *
+ * This is intentionally not part of the public tox.h API/ABI. It is meant for
+ * tests, profiling, and DEBUG logging.
+ */
+typedef struct Onion_Friend_Diagnostics {
+    uint16_t friend_num;
+    bool is_valid;
+    bool is_online;
+    bool know_dht_public_key;
+
+    uint16_t num_nodes;      // live nodes in the friend lookup list
+    uint16_t num_stored;     // live nodes that store the friend's onion key
+    bool dhtpk_ready;        // whether the onion DHTPK quorum is satisfied
+
+    uint64_t last_populated;
+    uint32_t populate_interval;
+    bool lookup_seed_pending;
+    uint64_t lookup_startup_until;
+
+    uint64_t last_dht_pk_onion_sent;
+    uint64_t last_dht_pk_dht_sent;
+    uint32_t dht_pk_onion_send_count;
+    int last_dht_pk_onion_result;
+    int last_dht_pk_dht_result;
+    uint64_t last_dht_pk_recv;
+
+    uint32_t run_count;
+    uint32_t pings;
+} Onion_Friend_Diagnostics;
+
+/** @brief Fill diagnostics for friend_num.
+ *
+ * @retval true on success.
+ * @retval false if friend_num is invalid or out is nullptr.
+ */
+non_null(1) nullable(3)
+bool onion_get_friend_diagnostics(const Onion_Client *onion_c, uint16_t friend_num,
+                                  Onion_Friend_Diagnostics *out);
 
 /** @brief Get the ip of friend friendnum and put it in ip_port
  *
@@ -4173,6 +4236,7 @@ typedef struct GC_Connection {
     uint8_t     session_public_key[ENC_PUBLIC_KEY_SIZE];   /* self session public key for this peer */
     uint8_t     session_secret_key[ENC_SECRET_KEY_SIZE];   /* self session secret key for this peer */
     uint8_t     session_shared_key[CRYPTO_SHARED_KEY_SIZE];  /* made with our session sk and peer's session pk */
+    uint8_t     peer_session_public_key[ENC_PUBLIC_KEY_SIZE];  /* peer's session pk the shared key is made with */
 
     int         tcp_connection_num;
     uint64_t    last_sent_tcp_relays_time;  /* the last time we attempted to send this peer our tcp relays */
@@ -14272,9 +14336,11 @@ void gcc_resend_packets(const GC_Chat *chat, GC_Connection *gconn);
  *
  * Puts the result in the shared session key buffer for `gconn`, which must have room for
  * CRYPTO_SHARED_KEY_SIZE bytes. This resulting shared key should be treated as a secret key.
+ *
+ * @return True on success.
  */
 non_null()
-void gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk);
+bool gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk);
 
 /** @brief Return true if we have a direct connection with `gconn`. */
 non_null()
@@ -20891,7 +20957,11 @@ int32_t encrypt_data(const uint8_t *public_key, const uint8_t *secret_key, const
     }
 
     uint8_t k[crypto_box_BEFORENMBYTES];
-    encrypt_precompute(public_key, secret_key, k);
+
+    if (encrypt_precompute(public_key, secret_key, k) != 0) {
+        return -1;
+    }
+
     const int ret = encrypt_data_symmetric(k, nonce, plain, length, encrypted);
     crypto_memzero(k, sizeof(k));
     return ret;
@@ -20905,7 +20975,11 @@ int32_t decrypt_data(const uint8_t *public_key, const uint8_t *secret_key, const
     }
 
     uint8_t k[crypto_box_BEFORENMBYTES];
-    encrypt_precompute(public_key, secret_key, k);
+
+    if (encrypt_precompute(public_key, secret_key, k) != 0) {
+        return -1;
+    }
+
     const int ret = decrypt_data_symmetric(k, nonce, encrypted, length, plain);
     crypto_memzero(k, sizeof(k));
     return ret;
@@ -23922,6 +23996,26 @@ void kill_dht(DHT *dht)
 #define MAX_SAVED_DHT_NODES (((DHT_FAKE_FRIEND_NUMBER * MAX_FRIEND_CLIENTS) + LCLIENT_LIST) * 2)
 
 non_null()
+static bool node_in_client_list(const Client_data *list, uint32_t length, const Node_format *node)
+{
+    for (uint32_t i = 0; i < length; ++i) {
+        if (!pk_equal(list[i].public_key, node->public_key)) {
+            continue;
+        }
+
+        if (list[i].assoc4.timestamp != 0 && ipport_equal(&list[i].assoc4.ip_port, &node->ip_port)) {
+            return true;
+        }
+
+        if (list[i].assoc6.timestamp != 0 && ipport_equal(&list[i].assoc6.ip_port, &node->ip_port)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+non_null()
 static bool node_in_list(const Node_format *list, uint32_t length, const Node_format *node)
 {
     for (uint32_t i = 0; i < length; ++i) {
@@ -23934,52 +24028,62 @@ static bool node_in_list(const Node_format *list, uint32_t length, const Node_fo
     return false;
 }
 
-typedef void dht_gather_cb(const uint8_t *public_key, const IP_Port *ipport, void *userdata);
-
-/** @brief Emits a node unless an identical one was already gathered.
- *
- * The live client lists overlap: the same node is regularly both in
- * `close_clientlist` and in a fake friend's `client_list`. They have to be
- * deduplicated as well, not just the loaded nodes, otherwise the first save
- * contains duplicates that the next save (where they arrive as loaded nodes)
- * drops, and a store/load/store cycle changes the state.
- */
-non_null(1, 2, 3, 4, 5) nullable(6)
-static void dht_save_gather_node(Node_format *gathered, uint32_t *entries, const uint8_t *public_key,
-                                 const IP_Port *ipport, dht_gather_cb *callback, void *userdata)
+/** Whether the close list or one of the first num_friends friends' lists has the node. */
+non_null()
+static bool node_in_dht_lists(const DHT *dht, uint32_t num_friends, const Node_format *node)
 {
-    Node_format node;
-    memcpy(node.public_key, public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    node.ip_port = *ipport;
-
-    if (node_in_list(gathered, *entries, &node)) {
-        return;
+    if (node_in_client_list(dht->close_clientlist, LCLIENT_LIST, node)) {
+        return true;
     }
 
-    gathered[*entries] = node;
-    ++*entries;
+    for (uint32_t i = 0; i < num_friends; ++i) {
+        if (node_in_client_list(dht->friends_list[i].client_list, MAX_FRIEND_CLIENTS, node)) {
+            return true;
+        }
+    }
 
-    callback(public_key, ipport, userdata);
+    return false;
+}
+
+typedef void dht_gather_cb(const uint8_t *public_key, const IP_Port *ipport, void *userdata);
+
+/** Gathers a friend's client, unless the close list or an earlier friend's list already gave it. */
+non_null(1, 3, 4, 5) nullable(6)
+static uint32_t dht_save_gather_friend_client(const DHT *dht, uint32_t friend_index,
+        const uint8_t *public_key, const IPPTsPng *assoc,
+        dht_gather_cb *callback, void *userdata)
+{
+    if (assoc->timestamp == 0) {
+        return 0;
+    }
+
+    Node_format node;
+    memcpy(node.public_key, public_key, CRYPTO_PUBLIC_KEY_SIZE);
+    node.ip_port = assoc->ip_port;
+
+    if (node_in_dht_lists(dht, friend_index, &node)) {
+        return 0;
+    }
+
+    callback(public_key, &assoc->ip_port, userdata);
+    return 1;
 }
 
 /** Calls callback for each entry worth saving */
 non_null(1, 2) nullable(3)
 static void dht_save_gather(const DHT *dht, dht_gather_cb *callback, void *userdata)
 {
-    /* Bounds itself: the live lists hold at most MAX_SAVED_DHT_NODES entries and
-     * the loaded loop below stops at that number. */
-    Node_format gathered[MAX_SAVED_DHT_NODES];
     uint32_t entries = 0;
 
     for (uint32_t i = 0; i < LCLIENT_LIST; ++i) {
         if (dht->close_clientlist[i].assoc4.timestamp != 0) {
-            dht_save_gather_node(gathered, &entries, dht->close_clientlist[i].public_key,
-                                 &dht->close_clientlist[i].assoc4.ip_port, callback, userdata);
+            callback(dht->close_clientlist[i].public_key, &dht->close_clientlist[i].assoc4.ip_port, userdata);
+            ++entries;
         }
 
         if (dht->close_clientlist[i].assoc6.timestamp != 0) {
-            dht_save_gather_node(gathered, &entries, dht->close_clientlist[i].public_key,
-                                 &dht->close_clientlist[i].assoc6.ip_port, callback, userdata);
+            callback(dht->close_clientlist[i].public_key, &dht->close_clientlist[i].assoc6.ip_port, userdata);
+            ++entries;
         }
     }
 
@@ -23987,21 +24091,27 @@ static void dht_save_gather(const DHT *dht, dht_gather_cb *callback, void *userd
         const DHT_Friend *const fr = &dht->friends_list[i];
 
         for (uint32_t j = 0; j < MAX_FRIEND_CLIENTS; ++j) {
-            if (fr->client_list[j].assoc4.timestamp != 0) {
-                dht_save_gather_node(gathered, &entries, fr->client_list[j].public_key,
-                                     &fr->client_list[j].assoc4.ip_port, callback, userdata);
-            }
-
-            if (fr->client_list[j].assoc6.timestamp != 0) {
-                dht_save_gather_node(gathered, &entries, fr->client_list[j].public_key,
-                                     &fr->client_list[j].assoc6.ip_port, callback, userdata);
-            }
+            const Client_data *const client = &fr->client_list[j];
+            entries += dht_save_gather_friend_client(dht, i, client->public_key, &client->assoc4, callback, userdata);
+            entries += dht_save_gather_friend_client(dht, i, client->public_key, &client->assoc6, callback, userdata);
         }
     }
 
+    const uint32_t num_saved_friends = min_u32(DHT_FAKE_FRIEND_NUMBER, dht->num_friends);
+
     for (uint32_t i = 0; i < dht->loaded_num_nodes && entries < MAX_SAVED_DHT_NODES; ++i) {
-        dht_save_gather_node(gathered, &entries, dht->loaded_nodes_list[i].public_key,
-                             &dht->loaded_nodes_list[i].ip_port, callback, userdata);
+        /* check for duplicate */
+        if (node_in_dht_lists(dht, num_saved_friends, &dht->loaded_nodes_list[i])) {
+            continue;
+        }
+
+        /* growing self dedup */
+        if (node_in_list(dht->loaded_nodes_list, i, &dht->loaded_nodes_list[i])) {
+            continue;
+        }
+
+        callback(dht->loaded_nodes_list[i].public_key, &dht->loaded_nodes_list[i].ip_port, userdata);
+        ++entries;
     }
 }
 
@@ -33096,6 +33206,11 @@ static int handle_gc_peer_info_response(const GC_Session *c, GC_Chat *chat, uint
         return -6;
     }
 
+    // A confirmed peer that reconnects may have changed its name or status.
+    const bool new_nick = peer->nick_length != peer_info->nick_length
+                          || memcmp(peer->nick, peer_info->nick, peer_info->nick_length) != 0;
+    const bool new_status = peer->status != peer_info->status;
+
     if (peer_update(chat, peer_info, peer_number) == -1) {
         LOGGER_WARNING(chat->log, "peer_update() failed");
         free(peer_info);
@@ -33106,6 +33221,14 @@ static int handle_gc_peer_info_response(const GC_Session *c, GC_Chat *chat, uint
 
     const bool was_confirmed = gconn->confirmed;
     gconn->confirmed = true;
+
+    if (was_confirmed && new_nick && c->nick_change != nullptr) {
+        c->nick_change(c->messenger, chat->group_number, peer->peer_id, peer->nick, peer->nick_length, userdata);
+    }
+
+    if (was_confirmed && new_status && c->status_change != nullptr) {
+        c->status_change(c->messenger, chat->group_number, peer->peer_id, peer->status, userdata);
+    }
 
     update_gc_peer_roles(chat);
 
@@ -34421,10 +34544,10 @@ static int handle_gc_topic(const GC_Session *c, GC_Chat *chat, const GC_Peer *pe
 
 /** @brief Handles a key exchange packet.
  *
- * Return 0 if packet is handled correctly.
- * Return -1 if length is invalid.
- * Return -2 if we fail to create a new session keypair.
- * Return -3 if response packet fails to send.
+ * @retval 0 if packet is handled correctly.
+ * @retval -1 if length is invalid.
+ * @retval -2 if we failed to create a new session shared key.
+ * @retval -3 if response packet fails to send.
  */
 non_null()
 static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, const uint8_t *data, uint16_t length)
@@ -34445,7 +34568,10 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
         }
 
         // now that we have response we can compute our new shared key and begin using it
-        gcc_make_session_shared_key(gconn, sender_public_session_key);
+        if (!gcc_make_session_shared_key(gconn, sender_public_session_key)) {
+            LOGGER_WARNING(chat->log, "failed generating session shared key with peer %u", gconn->public_key_hash);
+            return -2;
+        }
 
         gconn->pending_key_rotation_request = false;
 
@@ -34460,12 +34586,20 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
     uint8_t response[1 + ENC_PUBLIC_KEY_SIZE];
     uint8_t new_session_pk[ENC_PUBLIC_KEY_SIZE];
     uint8_t new_session_sk[ENC_SECRET_KEY_SIZE];
+    uint8_t new_session_shared_key[CRYPTO_SHARED_KEY_SIZE];
 
     net_pack_bool(&response[0], true);
 
     crypto_memlock(new_session_sk, sizeof(new_session_sk));
 
     create_gc_session_keypair(chat->log, chat->rng, new_session_pk, new_session_sk);
+
+    // equivalent to gcc_make_session_shared_key()
+    if (encrypt_precompute(sender_public_session_key, new_session_sk, new_session_shared_key) != 0) {
+        crypto_memzero(new_session_sk, sizeof(new_session_sk));
+        crypto_memunlock(new_session_sk, sizeof(new_session_sk));
+        return -2;
+    }
 
     memcpy(response + 1, new_session_pk, ENC_PUBLIC_KEY_SIZE);
 
@@ -34478,14 +34612,15 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
         return -3;
     }
 
-    // save new keys and compute new shared key AFTER sending response packet with old key
+    // save new keys AFTER sending response packet with old key
     memcpy(gconn->session_public_key, new_session_pk, sizeof(gconn->session_public_key));
     memcpy(gconn->session_secret_key, new_session_sk, sizeof(gconn->session_secret_key));
-
-    gcc_make_session_shared_key(gconn, sender_public_session_key);
+    memcpy(gconn->session_shared_key, new_session_shared_key, sizeof(gconn->session_shared_key));
+    memcpy(gconn->peer_session_public_key, sender_public_session_key, ENC_PUBLIC_KEY_SIZE);
 
     crypto_memzero(new_session_sk, sizeof(new_session_sk));
     crypto_memunlock(new_session_sk, sizeof(new_session_sk));
+    crypto_memzero(new_session_shared_key, sizeof(new_session_shared_key));
 
     gconn->last_key_rotation = mono_time_get(chat->mono_time);
 
@@ -36175,7 +36310,13 @@ static int handle_gc_handshake_response(const GC_Chat *chat, const uint8_t *send
 
     const uint8_t *sender_session_pk = data;
 
-    gcc_make_session_shared_key(gconn, sender_session_pk);
+    // With the same session key, we handled this response before: it's a copy, or the peer sent
+    // it again because our ack was lost. A peer that starts over sends a new key.
+    const bool again = gconn->handshaked && pk_equal(gconn->peer_session_public_key, sender_session_pk);
+
+    if (!gcc_make_session_shared_key(gconn, sender_session_pk)) {
+        return -1;
+    }
 
     const uint8_t *sig_pk = data + ENC_PUBLIC_KEY_SIZE;
 
@@ -36186,7 +36327,10 @@ static int handle_gc_handshake_response(const GC_Chat *chat, const uint8_t *send
 
     set_sig_pk(gconn->addr.public_key, sig_pk);
 
-    gcc_set_recv_message_id(gconn, 2);  // handshake response is always second packet
+    // Resetting the id again would make us wait for messages we already received.
+    if (!again) {
+        gcc_set_recv_message_id(gconn, 2);  // handshake response is always second packet
+    }
 
     gconn->handshaked = true;
 
@@ -36288,6 +36432,13 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
         }
 
         if (gconn->handshaked) {
+            // A request with the same session key is a copy. A peer that starts over sends a
+            // new key.
+            if (pk_equal(gconn->peer_session_public_key, data)) {
+                LOGGER_DEBUG(chat->log, "Handshaked peer %d sent its handshake request again; ignoring", peer_number);
+                return peer_number;
+            }
+
             gconn->handshaked = false;
             LOGGER_DEBUG(chat->log, "Handshaked peer sent a handshake request");
             return -1;
@@ -36342,7 +36493,11 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
 
     const uint8_t *sender_session_pk = data;
 
-    gcc_make_session_shared_key(gconn, sender_session_pk);
+    if (!gcc_make_session_shared_key(gconn, sender_session_pk)) {
+        LOGGER_WARNING(chat->log, "Session shared key generation failed.");
+        gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
+        return -1;
+    }
 
     if (!validate_sig_pk(get_enc_key(gconn->addr.public_key), public_sig_key)) {
         LOGGER_ERROR(chat->log, "Signature key did not match encryption key.");
@@ -36357,8 +36512,8 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
     set_sig_pk(gconn->addr.public_key, public_sig_key);
 
     if (join_type == HJ_PUBLIC && !is_public_chat(chat)) {
-        gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
         LOGGER_DEBUG(chat->log, "Ignoring invalid invite request");
+        gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
         return -1;
     }
 
@@ -40010,9 +40165,14 @@ bool gcc_encrypt_and_send_lossless_packet(const GC_Chat *chat, GC_Connection *gc
     return true;
 }
 
-void gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk)
+bool gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk)
 {
-    encrypt_precompute(sender_pk, gconn->session_secret_key, gconn->session_shared_key);
+    if (encrypt_precompute(sender_pk, gconn->session_secret_key, gconn->session_shared_key) != 0) {
+        return false;
+    }
+
+    memcpy(gconn->peer_session_public_key, sender_pk, ENC_PUBLIC_KEY_SIZE);
+    return true;
 }
 
 bool gcc_conn_is_direct(const Mono_Time *mono_time, const GC_Connection *gconn)
@@ -48806,7 +48966,9 @@ static int handle_packet_crypto_hs(Net_Crypto *c, int crypt_connection_id, const
     }
 
     if (pk_equal(dht_public_key, conn->dht_public_key)) {
-        encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key);
+        if (encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key) != 0) {
+            return -1;
+        }
 
         if (conn->status == CRYPTO_CONN_COOKIE_REQUESTING) {
             if (create_send_handshake(c, crypt_connection_id, cookie, dht_public_key) != 0) {
@@ -49094,7 +49256,11 @@ static int handle_new_connection_handshake(Net_Crypto *c, const IP_Port *source,
 
             memcpy(conn->recv_nonce, n_c.recv_nonce, CRYPTO_NONCE_SIZE);
             memcpy(conn->peersessionpublic_key, n_c.peersessionpublic_key, CRYPTO_PUBLIC_KEY_SIZE);
-            encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key);
+
+            if (encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key) != 0) {
+                free(n_c.cookie);
+                return -1;
+            }
 
             crypto_connection_add_source(c, crypt_connection_id, source);
 
@@ -49152,7 +49318,13 @@ int accept_crypto_connection(Net_Crypto *c, const New_Connection *n_c)
     memcpy(conn->peersessionpublic_key, n_c->peersessionpublic_key, CRYPTO_PUBLIC_KEY_SIZE);
     random_nonce(c->rng, conn->sent_nonce);
     crypto_new_keypair(c->rng, conn->sessionpublic_key, conn->sessionsecret_key);
-    encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key);
+
+    if (encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key) != 0) {
+        kill_tcp_connection_to(c->tcp_c, conn->connection_number_tcp);
+        wipe_crypto_connection(c, crypt_connection_id);
+        return -1;
+    }
+
     conn->status = CRYPTO_CONN_NOT_CONFIRMED;
 
     if (create_send_handshake(c, crypt_connection_id, n_c->cookie, n_c->dht_public_key) != 0) {
@@ -53761,8 +53933,8 @@ static int ipport_unpack(IP_Port *target, const uint8_t *data, unsigned int data
  *
  * new_path must be an empty memory location of at least Onion_Path size.
  *
- * return -1 on failure.
- * return 0 on success.
+ * @retval -1 on failure.
+ * @retval 0 on success.
  */
 int create_onion_path(const Random *rng, const DHT *dht, Onion_Path *new_path, const Node_format *nodes)
 {
@@ -53770,29 +53942,52 @@ int create_onion_path(const Random *rng, const DHT *dht, Onion_Path *new_path, c
         return -1;
     }
 
-    encrypt_precompute(nodes[0].public_key, dht_get_self_secret_key(dht), new_path->shared_key1);
-    memcpy(new_path->public_key1, dht_get_self_public_key(dht), CRYPTO_PUBLIC_KEY_SIZE);
+    Onion_Path temp_path;
+
+    // If the first hop is a tcp-relay, pubkey and sharedkey are never written or read, so we ignore the error.
+    // TODO(Green-Sky): refactor how tcp-relay onions work, maybe do a separate 2 hop onion path function.
+    if (encrypt_precompute(nodes[0].public_key, dht_get_self_secret_key(dht), temp_path.shared_key1) != 0 &&
+            !net_family_is_tcp_server(nodes[0].ip_port.ip.family)) {
+        return -1;
+    }
+
+    memcpy(temp_path.public_key1, dht_get_self_public_key(dht), CRYPTO_PUBLIC_KEY_SIZE);
 
     uint8_t random_public_key[CRYPTO_PUBLIC_KEY_SIZE];
     uint8_t random_secret_key[CRYPTO_SECRET_KEY_SIZE];
 
     crypto_new_keypair(rng, random_public_key, random_secret_key);
-    encrypt_precompute(nodes[1].public_key, random_secret_key, new_path->shared_key2);
-    memcpy(new_path->public_key2, random_public_key, CRYPTO_PUBLIC_KEY_SIZE);
+
+    if (encrypt_precompute(nodes[1].public_key, random_secret_key, temp_path.shared_key2) != 0) {
+        crypto_memzero(random_secret_key, sizeof(random_secret_key));
+        return -1;
+    }
+
+    memcpy(temp_path.public_key2, random_public_key, CRYPTO_PUBLIC_KEY_SIZE);
 
     crypto_new_keypair(rng, random_public_key, random_secret_key);
-    encrypt_precompute(nodes[2].public_key, random_secret_key, new_path->shared_key3);
-    memcpy(new_path->public_key3, random_public_key, CRYPTO_PUBLIC_KEY_SIZE);
+
+    if (encrypt_precompute(nodes[2].public_key, random_secret_key, temp_path.shared_key3) != 0) {
+        crypto_memzero(random_secret_key, sizeof(random_secret_key));
+        return -1;
+    }
+
+    memcpy(temp_path.public_key3, random_public_key, CRYPTO_PUBLIC_KEY_SIZE);
 
     crypto_memzero(random_secret_key, sizeof(random_secret_key));
 
-    new_path->ip_port1 = nodes[0].ip_port;
-    new_path->ip_port2 = nodes[1].ip_port;
-    new_path->ip_port3 = nodes[2].ip_port;
+    temp_path.ip_port1 = nodes[0].ip_port;
+    temp_path.ip_port2 = nodes[1].ip_port;
+    temp_path.ip_port3 = nodes[2].ip_port;
 
-    memcpy(new_path->node_public_key1, nodes[0].public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    memcpy(new_path->node_public_key2, nodes[1].public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    memcpy(new_path->node_public_key3, nodes[2].public_key, CRYPTO_PUBLIC_KEY_SIZE);
+    memcpy(temp_path.node_public_key1, nodes[0].public_key, CRYPTO_PUBLIC_KEY_SIZE);
+    memcpy(temp_path.node_public_key2, nodes[1].public_key, CRYPTO_PUBLIC_KEY_SIZE);
+    memcpy(temp_path.node_public_key3, nodes[2].public_key, CRYPTO_PUBLIC_KEY_SIZE);
+
+    // TODO(Green-Sky): factor out of Onion_Path
+    temp_path.path_num = 0;
+
+    *new_path = temp_path;
 
     return 0;
 }
@@ -54459,6 +54654,15 @@ struct Onion_Friend {
 
     uint64_t last_dht_pk_onion_sent;
     uint64_t last_dht_pk_dht_sent;
+    uint32_t dht_pk_onion_send_count; // successful onion DHTPK sends since the lookup quorum became ready
+    bool dht_pk_onion_ready;          // whether the friend lookup list currently satisfies the DHTPK quorum
+
+    bool lookup_seed_pending;         // friend lookup needs an immediate seed request
+    uint64_t lookup_startup_until;    // end of the aggressive startup/recovery window
+    uint64_t last_dht_pk_recv;        // last accepted onion/DHT DHTPK packet
+    int last_dht_pk_onion_result;     // last send_dhtpk_announce(onion) result
+    int last_dht_pk_dht_result;       // last send_dhtpk_announce(dht) result
+    uint64_t last_diag_log;           // rate limit for diagnostic DEBUG logs
 
     uint64_t last_noreplay;
 
@@ -54545,7 +54749,13 @@ struct Onion_Client {
 
     uint64_t ping_nodes_budget_last_sec;
     uint32_t ping_nodes_budget_sent;
+
+    bool friend_lookup_seeded; // whether the current onion connection has seeded friend lookups
+    uint64_t self_startup_until; // end of the aggressive self-announce startup window
 };
+
+/** Short retry intervals after the first successful onion DHTPK send. */
+static const uint32_t onion_dhtpk_initial_retry_intervals[ONION_DHTPK_INITIAL_RETRIES] = {1, 2, 5};
 
 /* DEBUG: onion announce callsite counters */
 static uint64_t dbg_onion_stats_time = 0;
@@ -54887,6 +55097,117 @@ static bool onion_node_timed_out(const Onion_Node *node, const Mono_Time *mono_t
     return node->timestamp == 0
            || (node->pings_since_last_response >= ONION_NODE_MAX_PINGS
                && mono_time_is_timeout(mono_time, node->last_pinged, ONION_NODE_TIMEOUT));
+}
+
+/** Count live friend lookup nodes and collect the indices of stored nodes.
+ *
+ * This is the same population used by send_onion_data() to decide whether an
+ * onion DHTPK packet can be sent.
+ */
+non_null()
+static uint16_t onion_friend_get_good_nodes(const Onion_Client *onion_c, uint16_t friend_num,
+        uint16_t *good_nodes, uint16_t *num_nodes)
+{
+    const Onion_Node *node_list = onion_c->friends_list[friend_num].clients_list;
+    uint16_t num_good = 0;
+    *num_nodes = 0;
+
+    for (unsigned int i = 0; i < MAX_ONION_CLIENTS; ++i) {
+        if (onion_node_timed_out(&node_list[i], onion_c->mono_time)) {
+            continue;
+        }
+
+        ++*num_nodes;
+
+        if (node_list[i].is_stored != 0) {
+            good_nodes[num_good] = (uint16_t)i;
+            ++num_good;
+        }
+    }
+
+    return num_good;
+}
+
+/** Whether the friend lookup list has enough stored nodes for onion DHTPK. */
+non_null()
+static bool onion_friend_dhtpk_ready(const Onion_Client *onion_c, uint16_t friend_num)
+{
+    uint16_t good_nodes[MAX_ONION_CLIENTS];
+    uint16_t num_nodes = 0;
+    const uint16_t num_good = onion_friend_get_good_nodes(onion_c, friend_num, good_nodes, &num_nodes);
+    return num_good >= (num_nodes - 1) / 4 + 1;
+}
+
+/** Onion DHTPK send interval for the current recovery burst.
+ *
+ * The first send after the quorum becomes ready is immediate. The next three
+ * successful sends use short retries, then the normal interval is restored.
+ */
+non_null()
+static uint32_t onion_dhtpk_onion_interval(const Onion_Friend *o_friend)
+{
+    if (o_friend->dht_pk_onion_send_count == 0) {
+        return 0;
+    }
+
+    if (o_friend->dht_pk_onion_send_count <= ONION_DHTPK_INITIAL_RETRIES) {
+        return onion_dhtpk_initial_retry_intervals[o_friend->dht_pk_onion_send_count - 1];
+    }
+
+    return ONION_DHTPK_SEND_INTERVAL;
+}
+
+/** Update quorum readiness. Return true when the quorum became ready. */
+non_null()
+static bool onion_friend_update_dhtpk_ready(Onion_Friend *o_friend, bool ready)
+{
+    const bool became_ready = ready && !o_friend->dht_pk_onion_ready;
+    o_friend->dht_pk_onion_ready = ready;
+
+    if (became_ready) {
+        // Send DHTPK immediately instead of waiting for an old retry timer.
+        o_friend->dht_pk_onion_send_count = 0;
+    }
+
+    return became_ready;
+}
+
+/** Whether the aggressive startup/recovery lookup window is active. */
+non_null()
+static bool onion_friend_startup_active(const Onion_Friend *o_friend, uint64_t now)
+{
+    return o_friend->lookup_startup_until != 0 && now < o_friend->lookup_startup_until;
+}
+
+/** Seed a friend lookup immediately and start the aggressive recovery window.
+ *
+ * This is used on fresh start, friend add, and onion reconnect so we do not
+ * wait for the normal randomized populate timer before sending the first
+ * onion announce requests for the friend.
+ */
+non_null()
+static void onion_friend_seed_lookup(Onion_Client *onion_c, uint16_t friend_num)
+{
+    if (friend_num >= onion_c->num_friends) {
+        return;
+    }
+
+    Onion_Friend *o_friend = &onion_c->friends_list[friend_num];
+
+    if (!o_friend->is_valid || o_friend->is_online) {
+        return;
+    }
+
+    const uint64_t now = mono_time_get(onion_c->mono_time);
+    o_friend->lookup_seed_pending = true;
+    o_friend->lookup_startup_until = now + ONION_FRIEND_STARTUP_WINDOW;
+    o_friend->populate_interval = ONION_FRIEND_STARTUP_POPULATE_INTERVAL;
+    o_friend->last_populated = 0;
+    o_friend->run_count = 0;
+    o_friend->pings = 0;
+    o_friend->time_last_pinged = 0;
+    o_friend->dht_pk_onion_send_count = 0;
+    o_friend->dht_pk_onion_ready = false;
 }
 
 /** @brief Create a new path or use an old suitable one (if pathnum is valid)
@@ -55421,6 +55742,9 @@ static bool handle_group_announce_response(Onion_Client *onion_c, uint32_t num, 
     return onion_c->group_announce_response(onion_c, num, plain, plain_size, onion_c->group_announce_response_user_data);
 }
 
+non_null()
+static int send_dhtpk_announce(Onion_Client *onion_c, uint16_t friend_num, uint8_t onion_dht_both);
+
 non_null(1, 2, 3) nullable(5)
 static int handle_announce_response(void *object, const IP_Port *source, const uint8_t *packet, uint16_t length,
                                     void *userdata)
@@ -55488,6 +55812,32 @@ static int handle_announce_response(void *object, const IP_Port *source, const u
 
         if (client_ping_nodes(onion_c, num, nodes, num_nodes, source) == -1) {
             return 1;
+        }
+    }
+
+    /* During the startup/recovery window, send onion DHTPK as soon as a
+     * friend announce response makes the lookup quorum ready, instead of
+     * waiting for the next do_friend() tick.
+     */
+    if (num > 0) {
+        Onion_Friend *o_friend = &onion_c->friends_list[num - 1];
+        const uint64_t now = mono_time_get(onion_c->mono_time);
+
+        if (o_friend->is_valid && !o_friend->is_online && onion_friend_startup_active(o_friend, now)) {
+            const bool ready = onion_friend_dhtpk_ready(onion_c, (uint16_t)(num - 1));
+            const bool became_ready = onion_friend_update_dhtpk_ready(o_friend, ready);
+            const uint32_t interval = onion_dhtpk_onion_interval(o_friend);
+
+            if (ready && (became_ready || interval == 0
+                          || mono_time_is_timeout(onion_c->mono_time, o_friend->last_dht_pk_onion_sent, interval))) {
+                const int result = send_dhtpk_announce(onion_c, (uint16_t)(num - 1), 0);
+                o_friend->last_dht_pk_onion_result = result;
+
+                if (result >= 1) {
+                    o_friend->last_dht_pk_onion_sent = now;
+                    ++o_friend->dht_pk_onion_send_count;
+                }
+            }
         }
     }
 
@@ -55650,6 +56000,9 @@ static int handle_dhtpk_announce(void *object, const uint8_t *source_pubkey, con
     }
 
     onion_c->friends_list[friend_num].last_noreplay = no_replay;
+    onion_c->friends_list[friend_num].last_dht_pk_recv = mono_time_get(onion_c->mono_time);
+
+    LOGGER_DEBUG(onion_c->logger, "onion: friend %d received DHTPK via onion/DHT", friend_num);
 
     if (onion_c->friends_list[friend_num].dht_pk_callback != nullptr) {
         onion_c->friends_list[friend_num].dht_pk_callback(onion_c->friends_list[friend_num].dht_pk_callback_object,
@@ -55735,23 +56088,10 @@ int send_onion_data(Onion_Client *onion_c, int friend_num, const uint8_t *data, 
         return -1;
     }
 
-    unsigned int good_nodes[MAX_ONION_CLIENTS];
-    unsigned int num_good = 0;
-    unsigned int num_nodes = 0;
+    uint16_t good_nodes[MAX_ONION_CLIENTS];
+    uint16_t num_nodes = 0;
+    const uint16_t num_good = onion_friend_get_good_nodes(onion_c, friend_num, good_nodes, &num_nodes);
     const Onion_Node *node_list = onion_c->friends_list[friend_num].clients_list;
-
-    for (unsigned int i = 0; i < MAX_ONION_CLIENTS; ++i) {
-        if (onion_node_timed_out(&node_list[i], onion_c->mono_time)) {
-            continue;
-        }
-
-        ++num_nodes;
-
-        if (node_list[i].is_stored != 0) {
-            good_nodes[num_good] = i;
-            ++num_good;
-        }
-    }
 
     if (num_good < (num_nodes - 1) / 4 + 1) {
         return -1;
@@ -56015,6 +56355,8 @@ int onion_addfriend(Onion_Client *onion_c, const uint8_t *public_key)
         ANNOUNCE_POPULATE_TIMEOUT_LOW +
         random_range_u32(onion_c->rng, 60);
 
+    onion_friend_seed_lookup(onion_c, (uint16_t)index);
+
     return index;
 }
 
@@ -56178,15 +56520,88 @@ int onion_set_friend_online(Onion_Client *onion_c, int friend_num, bool is_onlin
         return -1;
     }
 
+    const bool was_online = onion_c->friends_list[friend_num].is_online;
     onion_c->friends_list[friend_num].is_online = is_online;
 
     /* This should prevent some clock related issues */
     if (!is_online) {
         onion_c->friends_list[friend_num].last_noreplay = 0;
         onion_c->friends_list[friend_num].run_count = 0;
+        onion_c->friends_list[friend_num].dht_pk_onion_send_count = 0;
+        onion_c->friends_list[friend_num].dht_pk_onion_ready = false;
+
+        if (was_online) {
+            onion_friend_seed_lookup(onion_c, (uint16_t)friend_num);
+        }
     }
 
     return 0;
+}
+
+non_null(1) nullable(3)
+bool onion_get_friend_diagnostics(const Onion_Client *onion_c, uint16_t friend_num,
+                                  Onion_Friend_Diagnostics *out)
+{
+    if (out == nullptr || friend_num >= onion_c->num_friends) {
+        return false;
+    }
+
+    const Onion_Friend *o_friend = &onion_c->friends_list[friend_num];
+    uint16_t good_nodes[MAX_ONION_CLIENTS];
+    uint16_t num_nodes = 0;
+    const uint16_t num_good = onion_friend_get_good_nodes(onion_c, friend_num, good_nodes, &num_nodes);
+
+    out->friend_num = friend_num;
+    out->is_valid = o_friend->is_valid;
+    out->is_online = o_friend->is_online;
+    out->know_dht_public_key = o_friend->know_dht_public_key;
+    out->num_nodes = num_nodes;
+    out->num_stored = num_good;
+    out->dhtpk_ready = num_good >= (num_nodes - 1) / 4 + 1;
+    out->last_populated = o_friend->last_populated;
+    out->populate_interval = o_friend->populate_interval;
+    out->lookup_seed_pending = o_friend->lookup_seed_pending;
+    out->lookup_startup_until = o_friend->lookup_startup_until;
+    out->last_dht_pk_onion_sent = o_friend->last_dht_pk_onion_sent;
+    out->last_dht_pk_dht_sent = o_friend->last_dht_pk_dht_sent;
+    out->dht_pk_onion_send_count = o_friend->dht_pk_onion_send_count;
+    out->last_dht_pk_onion_result = o_friend->last_dht_pk_onion_result;
+    out->last_dht_pk_dht_result = o_friend->last_dht_pk_dht_result;
+    out->last_dht_pk_recv = o_friend->last_dht_pk_recv;
+    out->run_count = o_friend->run_count;
+    out->pings = o_friend->pings;
+    return true;
+}
+
+non_null()
+static void onion_friend_log_diagnostics(Onion_Client *onion_c, uint16_t friend_num, bool force)
+{
+    Onion_Friend *o_friend = &onion_c->friends_list[friend_num];
+    const uint64_t now = mono_time_get(onion_c->mono_time);
+
+    if (!force && now - o_friend->last_diag_log < ONION_FRIEND_DIAG_LOG_INTERVAL) {
+        return;
+    }
+
+    Onion_Friend_Diagnostics diag;
+
+    if (!onion_get_friend_diagnostics(onion_c, friend_num, &diag)) {
+        return;
+    }
+
+    o_friend->last_diag_log = now;
+    LOGGER_DEBUG(onion_c->logger,
+                 "onion: friend %u diag online=%d valid=%d know_dht=%d nodes=%u stored=%u ready=%d "
+                 "seed=%d startup_until=%llu last_pop=%llu pop_interval=%u "
+                 "dhtpk_onion_sent=%llu count=%u result=%d dht_sent=%llu result=%d recv=%llu run=%u pings=%u",
+                 (unsigned)friend_num, (int)diag.is_online, (int)diag.is_valid, (int)diag.know_dht_public_key,
+                 (unsigned)diag.num_nodes, (unsigned)diag.num_stored, (int)diag.dhtpk_ready,
+                 (int)diag.lookup_seed_pending, (unsigned long long)diag.lookup_startup_until,
+                 (unsigned long long)diag.last_populated, (unsigned)diag.populate_interval,
+                 (unsigned long long)diag.last_dht_pk_onion_sent, (unsigned)diag.dht_pk_onion_send_count,
+                 diag.last_dht_pk_onion_result, (unsigned long long)diag.last_dht_pk_dht_sent,
+                 diag.last_dht_pk_dht_result, (unsigned long long)diag.last_dht_pk_recv,
+                 (unsigned)diag.run_count, (unsigned)diag.pings);
 }
 
 non_null()
@@ -56232,6 +56647,7 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
     uint32_t interval;
     const uint64_t tm = mono_time_get(onion_c->mono_time);
     const bool friend_is_new = o_friend->run_count <= ANNOUNCE_FRIEND_RUN_COUNT_BEGINNING;
+    const bool startup_active = onion_friend_startup_active(o_friend, tm);
 
     if (!friend_is_new) {
         // how often we ping a node for a friend depends on how many times we've already tried.
@@ -56249,17 +56665,41 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
 
     assert(interval >= ANNOUNCE_FRIEND_NEW_INTERVAL); // an int overflow would be devastating
 
-    /* send packets to friend telling them our DHT public key. */
-    if (mono_time_is_timeout(onion_c->mono_time, onion_c->friends_list[friendnum].last_dht_pk_onion_sent,
-                             ONION_DHTPK_SEND_INTERVAL)) {
-        if (send_dhtpk_announce(onion_c, friendnum, 0) >= 1) {
-            onion_c->friends_list[friendnum].last_dht_pk_onion_sent = tm;
+    /* During the startup/recovery window we ping friend lookup nodes more
+     * aggressively. The normal backoff interval is still computed above so
+     * that behavior returns to the existing schedule once the window ends.
+     */
+    const uint32_t ping_interval = startup_active ? ONION_FRIEND_STARTUP_NODE_INTERVAL : interval;
+
+    /* Send packets to the friend telling them our DHT public key. When the
+     * lookup quorum first becomes ready, send immediately and use a few short
+     * retries before returning to the normal interval.
+     */
+    const bool became_ready = onion_friend_update_dhtpk_ready(o_friend, onion_friend_dhtpk_ready(onion_c, friendnum));
+
+    if (became_ready) {
+        onion_friend_log_diagnostics(onion_c, friendnum, true);
+    }
+
+    const uint32_t dhtpk_onion_interval = onion_dhtpk_onion_interval(o_friend);
+
+    if (dhtpk_onion_interval == 0
+            || mono_time_is_timeout(onion_c->mono_time, o_friend->last_dht_pk_onion_sent, dhtpk_onion_interval)) {
+        const int result = send_dhtpk_announce(onion_c, friendnum, 0);
+        o_friend->last_dht_pk_onion_result = result;
+
+        if (result >= 1) {
+            o_friend->last_dht_pk_onion_sent = tm;
+            ++o_friend->dht_pk_onion_send_count;
         }
     }
 
     if (mono_time_is_timeout(onion_c->mono_time, onion_c->friends_list[friendnum].last_dht_pk_dht_sent,
                              DHT_DHTPK_SEND_INTERVAL)) {
-        if (send_dhtpk_announce(onion_c, friendnum, 1) >= 1) {
+        const int result = send_dhtpk_announce(onion_c, friendnum, 1);
+        o_friend->last_dht_pk_dht_result = result;
+
+        if (result >= 1) {
             onion_c->friends_list[friendnum].last_dht_pk_dht_sent = tm;
         }
     }
@@ -56268,7 +56708,7 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
 
     Onion_Node *node_list = o_friend->clients_list;
 
-    uint32_t spacing_timeout = interval / (MAX_ONION_CLIENTS / 2);
+    uint32_t spacing_timeout = ping_interval / (MAX_ONION_CLIENTS / 2);
     if (spacing_timeout == 0) {
         spacing_timeout = 1;
     }
@@ -56280,10 +56720,14 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
 
         ++count;
 
-        // we don't want new nodes to be pinged immediately
+        // Normally we don't ping new nodes immediately. During the startup/
+        // recovery window we do, to shave a tick off friend-online latency.
         if (node_list[i].last_pinged == 0) {
             node_list[i].last_pinged = tm;
-            continue;
+
+            if (!startup_active) {
+                continue;
+            }
         }
 
         // node hasn't responded in a while so we skip it
@@ -56297,7 +56741,7 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
             continue;
         }
 
-        if (!mono_time_is_timeout(onion_c->mono_time, node_list[i].last_pinged, interval)) {
+        if (!mono_time_is_timeout(onion_c->mono_time, node_list[i].last_pinged, ping_interval)) {
             continue;
         }
 
@@ -56316,8 +56760,14 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
     }
 
     if (count == MAX_ONION_CLIENTS) {
+        o_friend->lookup_seed_pending = false;
+
         if (!friend_is_new) {
             o_friend->last_populated = tm;
+        }
+
+        if (startup_active) {
+            onion_friend_log_diagnostics(onion_c, friendnum, false);
         }
 
         return;
@@ -56325,8 +56775,12 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
 
     // check if path nodes list for this friend needs to be repopulated
     uint32_t populate_timeout = ANNOUNCE_POPULATE_TIMEOUT;
+    uint16_t fanout = 1;
 
-    if (count <= MAX_ONION_CLIENTS / 2) {
+    if (startup_active || o_friend->lookup_seed_pending) {
+        populate_timeout = ONION_FRIEND_STARTUP_POPULATE_INTERVAL;
+        fanout = ONION_FRIEND_STARTUP_POPULATE_FANOUT;
+    } else if (count <= MAX_ONION_CLIENTS / 2) {
         if (o_friend->populate_interval == 0) {
             o_friend->populate_interval =
                 ANNOUNCE_POPULATE_TIMEOUT_LOW +
@@ -56336,11 +56790,27 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
         populate_timeout = o_friend->populate_interval;
     }
 
-    if (mono_time_is_timeout(onion_c->mono_time, o_friend->last_populated, populate_timeout)) {
-        const uint16_t num_nodes = min_u16(onion_c->path_nodes_index, MAX_PATH_NODES);
-        const uint16_t n = min_u16(num_nodes, 1);
+    if (o_friend->lookup_seed_pending
+            || mono_time_is_timeout(onion_c->mono_time, o_friend->last_populated, populate_timeout)) {
+        const Node_format *path_nodes = onion_c->path_nodes;
+        uint16_t num_nodes = min_u16(onion_c->path_nodes_index, MAX_PATH_NODES);
+
+        /* On a fresh TCP-only start the DHT-derived path node list may still
+         * be empty. Fall back to the bootstrap nodes so the first friend
+         * lookup requests can be sent as soon as a TCP relay is usable.
+         */
+        if (num_nodes == 0) {
+            path_nodes = onion_c->path_nodes_bs;
+            num_nodes = min_u16(onion_c->path_nodes_index_bs, MAX_PATH_NODES);
+        }
+
+        const uint16_t n = min_u16(num_nodes, fanout);
 
         if (n == 0) {
+            if (startup_active) {
+                onion_friend_log_diagnostics(onion_c, friendnum, false);
+            }
+
             return;
         }
 
@@ -56356,8 +56826,8 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
             ++dbg_friend_repopulate;
 
             if (client_send_announce_request(onion_c, friendnum + 1,
-                                             &onion_c->path_nodes[num].ip_port,
-                                             onion_c->path_nodes[num].public_key,
+                                             &path_nodes[num].ip_port,
+                                             path_nodes[num].public_key,
                                              nullptr, -1) == 0) {
                 sent_any = true;
             }
@@ -56369,15 +56839,25 @@ static void do_friend(Onion_Client *onion_c, uint16_t friendnum)
          */
         if (sent_any) {
             o_friend->last_populated = tm;
+            o_friend->lookup_seed_pending = false;
 
-            /*
-             * Choose a new random interval for next time.
-             * This prevents all friends from repopulating in the same second.
-             */
-            o_friend->populate_interval =
-                ANNOUNCE_POPULATE_TIMEOUT_LOW +
-                random_range_u32(onion_c->rng, 60);
+            if (startup_active) {
+                /* Keep the fast startup cadence until the window expires. */
+                o_friend->populate_interval = ONION_FRIEND_STARTUP_POPULATE_INTERVAL;
+            } else {
+                /*
+                 * Choose a new random interval for next time.
+                 * This prevents all friends from repopulating in the same second.
+                 */
+                o_friend->populate_interval =
+                    ANNOUNCE_POPULATE_TIMEOUT_LOW +
+                    random_range_u32(onion_c->rng, 60);
+            }
         }
+    }
+
+    if (startup_active || o_friend->lookup_seed_pending) {
+        onion_friend_log_diagnostics(onion_c, friendnum, false);
     }
 }
 
@@ -56406,6 +56886,8 @@ static void do_announce(Onion_Client *onion_c)
 {
     unsigned int count = 0;
     Onion_Node *node_list = onion_c->clients_announce_list;
+    const uint64_t now = mono_time_get(onion_c->mono_time);
+    const bool self_startup_active = now < onion_c->self_startup_until;
 
     for (unsigned int i = 0; i < MAX_ONION_CLIENTS_ANNOUNCE; ++i) {
         if (onion_node_timed_out(&node_list[i], onion_c->mono_time)) {
@@ -56425,7 +56907,8 @@ static void do_announce(Onion_Client *onion_c)
         }
 
 
-        unsigned int interval = ANNOUNCE_INTERVAL_NOT_ANNOUNCED;
+        unsigned int interval = self_startup_active ? ONION_SELF_STARTUP_NOT_ANNOUNCED_INTERVAL
+                                 : ANNOUNCE_INTERVAL_NOT_ANNOUNCED;
 
         if (node_list[i].is_stored != 0
                 && path_exists(onion_c->mono_time, &onion_c->onion_paths_self, node_list[i].path_used)) {
@@ -56474,8 +56957,12 @@ static void do_announce(Onion_Client *onion_c)
 
     // check if list needs to be re-populated
     uint32_t populate_timeout = ANNOUNCE_POPULATE_TIMEOUT;
+    unsigned int populate_fanout = MAX_ONION_CLIENTS_ANNOUNCE / 2;
 
-    if (count <= MAX_ONION_CLIENTS_ANNOUNCE / 2) {
+    if (self_startup_active) {
+        populate_timeout = ONION_SELF_STARTUP_POPULATE_INTERVAL;
+        populate_fanout = MAX_ONION_CLIENTS_ANNOUNCE;
+    } else if (count <= MAX_ONION_CLIENTS_ANNOUNCE / 2) {
         populate_timeout = ANNOUNCE_POPULATE_TIMEOUT_LOW;
     }
 
@@ -56497,7 +56984,11 @@ static void do_announce(Onion_Client *onion_c)
 
         onion_c->last_populated = mono_time_get(onion_c->mono_time);
 
-        for (unsigned i = 0; i < (MAX_ONION_CLIENTS_ANNOUNCE / 2); ++i) {
+        for (unsigned i = 0; i < populate_fanout; ++i) {
+            if (!onion_repopulate_budget_allow(onion_c)) {
+                break;
+            }
+
             const uint32_t num = random_range_u32(onion_c->rng, num_nodes);
 
             ++dbg_self_repopulate;
@@ -56568,6 +57059,14 @@ static void reset_friend_run_counts(Onion_Client *onion_c)
     }
 }
 
+non_null()
+static void seed_all_friend_lookups(Onion_Client *onion_c)
+{
+    for (uint16_t i = 0; i < onion_c->num_friends; ++i) {
+        onion_friend_seed_lookup(onion_c, i);
+    }
+}
+
 #define ONION_CONNECTION_SECONDS 3
 #define ONION_CONNECTED_TIMEOUT 10
 
@@ -56599,7 +57098,15 @@ void do_onion_client(Onion_Client *onion_c)
 
     ESTIMATE_CPU_CYCLES(150000); /* baseline cost of onion client loop */
 
-    if (mono_time_is_timeout(onion_c->mono_time, onion_c->first_run, ONION_CONNECTION_SECONDS)) {
+    const uint64_t now = mono_time_get(onion_c->mono_time);
+    const bool self_startup_active = now < onion_c->self_startup_until;
+
+    /* During startup, keep self-announce and path population running every
+     * tick instead of waiting for the normal first-run delay. This is needed
+     * to approach the fast friend-online target on TCP-only public starts.
+     */
+    if (self_startup_active
+            || mono_time_is_timeout(onion_c->mono_time, onion_c->first_run, ONION_CONNECTION_SECONDS)) {
         populate_path_nodes(onion_c);
         do_announce(onion_c);
     }
@@ -56607,6 +57114,7 @@ void do_onion_client(Onion_Client *onion_c)
     if (onion_isconnected(onion_c)) {
         if (mono_time_is_timeout(onion_c->mono_time, onion_c->last_time_connected, ONION_CONNECTED_TIMEOUT)) {
             reset_friend_run_counts(onion_c);
+            seed_all_friend_lookups(onion_c);
         }
 
         onion_c->last_time_connected = mono_time_get(onion_c->mono_time);
@@ -56623,13 +57131,44 @@ void do_onion_client(Onion_Client *onion_c)
     onion_c->udp_connected = dht_non_lan_connected(onion_c->dht);
     onion_c->udp_connected_lan_only_is_ok = dht_isconnected(onion_c->dht);
 
-    if (mono_time_is_timeout(onion_c->mono_time, onion_c->first_run, ONION_CONNECTION_SECONDS * 2)) {
+    if (self_startup_active) {
+        /* Enable TCP onion relays immediately while we are still determining
+         * whether UDP is usable. The normal decision below restores the
+         * steady-state setting once the startup window ends.
+         */
+        set_tcp_onion_status(nc_get_tcp_c(onion_c->c), !onion_c->udp_connected);
+    } else if (mono_time_is_timeout(onion_c->mono_time, onion_c->first_run, ONION_CONNECTION_SECONDS * 2)) {
         set_tcp_onion_status(nc_get_tcp_c(onion_c->c), !onion_c->udp_connected);
     }
 
-    if (onion_connection_status(onion_c, false) != ONION_CONNECTION_STATUS_NONE) {
+    const Onion_Connection_Status conn_status = onion_connection_status(onion_c, false);
+
+    if (conn_status != ONION_CONNECTION_STATUS_NONE) {
+        if (!onion_c->friend_lookup_seeded) {
+            populate_path_nodes(onion_c);
+            reset_friend_run_counts(onion_c);
+            seed_all_friend_lookups(onion_c);
+            onion_c->friend_lookup_seeded = true;
+        }
+
         for (unsigned i = 0; i < onion_c->num_friends; ++i) {
             do_friend(onion_c, i);
+        }
+    } else {
+        onion_c->friend_lookup_seeded = false;
+
+        /* Start friend onion lookup during the startup/recovery window even
+         * before our own onion announce quorum is fully online. This is the
+         * path that lets TCP-only public starts approach the 5 s average /
+         * 20 s soft target instead of waiting for the normal populate timer.
+         */
+        for (unsigned i = 0; i < onion_c->num_friends; ++i) {
+            const Onion_Friend *o_friend = &onion_c->friends_list[i];
+
+            if (o_friend->is_valid && !o_friend->is_online
+                    && (o_friend->lookup_seed_pending || onion_friend_startup_active(o_friend, now))) {
+                do_friend(onion_c, i);
+            }
         }
     }
 
@@ -56662,6 +57201,7 @@ Onion_Client *new_onion_client(const Logger *logger, const Random *rng, const Mo
     onion_c->mono_time = mono_time;
     onion_c->logger = logger;
     onion_c->rng = rng;
+    onion_c->self_startup_until = mono_time_get(mono_time) + ONION_SELF_STARTUP_WINDOW;
     onion_c->dht = nc_get_dht(c);
     onion_c->net = dht_get_net(onion_c->dht);
     onion_c->c = c;
@@ -57868,9 +58408,9 @@ static int handle_handshake(TCP_Client_Connection *tcp_conn, const uint8_t *data
     }
 
     memcpy(tcp_conn->recv_nonce, plain + CRYPTO_PUBLIC_KEY_SIZE, CRYPTO_NONCE_SIZE);
-    encrypt_precompute(plain, tcp_conn->temp_secret_key, tcp_conn->con.shared_key);
+    const int ret = encrypt_precompute(plain, tcp_conn->temp_secret_key, tcp_conn->con.shared_key);
     crypto_memzero(tcp_conn->temp_secret_key, CRYPTO_SECRET_KEY_SIZE);
-    return 0;
+    return ret;
 }
 
 /**
@@ -58154,7 +58694,14 @@ TCP_Client_Connection *new_TCP_connection(
     temp->con.net_profile = net_profile;
     memcpy(temp->public_key, public_key, CRYPTO_PUBLIC_KEY_SIZE);
     memcpy(temp->self_public_key, self_public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    encrypt_precompute(temp->public_key, self_secret_key, temp->con.shared_key);
+
+    if (encrypt_precompute(temp->public_key, self_secret_key, temp->con.shared_key) != 0) {
+        LOGGER_WARNING(logger, "Failed to precompute shared key.");
+        free(temp);
+        kill_sock(ns, sock);
+        return nullptr;
+    }
+
     temp->ip_port = *ip_port;
     temp->proxy_info = *proxy_info;
 
@@ -58175,8 +58722,8 @@ TCP_Client_Connection *new_TCP_connection(
             temp->status = TCP_CLIENT_CONNECTING;
 
             if (generate_handshake(temp) == -1) {
-                kill_sock(ns, sock);
                 free(temp);
+                kill_sock(ns, sock);
                 return nullptr;
             }
 
@@ -60965,7 +61512,12 @@ static int handle_TCP_handshake(const Logger *logger, TCP_Secure_Connection *con
     }
 
     uint8_t shared_key[CRYPTO_SHARED_KEY_SIZE];
-    encrypt_precompute(data, self_secret_key, shared_key);
+
+    if (encrypt_precompute(data, self_secret_key, shared_key) != 0) {
+        LOGGER_ERROR(logger, "invalid TCP handshake, shared key pre-computation failed");
+        return -1;
+    }
+
     uint8_t plain[TCP_HANDSHAKE_PLAIN_SIZE];
     int len = decrypt_data_symmetric(shared_key, data + CRYPTO_PUBLIC_KEY_SIZE,
                                      data + CRYPTO_PUBLIC_KEY_SIZE + CRYPTO_NONCE_SIZE, TCP_HANDSHAKE_PLAIN_SIZE + CRYPTO_MAC_SIZE, plain);
@@ -60990,15 +61542,24 @@ static int handle_TCP_handshake(const Logger *logger, TCP_Secure_Connection *con
     len = encrypt_data_symmetric(shared_key, response, resp_plain, TCP_HANDSHAKE_PLAIN_SIZE,
                                  response + CRYPTO_NONCE_SIZE);
 
+    crypto_memzero(shared_key, sizeof(shared_key));
+
     if (len != TCP_HANDSHAKE_PLAIN_SIZE + CRYPTO_MAC_SIZE) {
-        crypto_memzero(shared_key, sizeof(shared_key));
+        crypto_memzero(temp_secret_key, sizeof(temp_secret_key));
         return -1;
     }
+
+    if (encrypt_precompute(plain, temp_secret_key, con->con.shared_key) != 0) {
+        LOGGER_ERROR(logger, "invalid TCP handshake, session shared key precomputation failed");
+        crypto_memzero(temp_secret_key, sizeof(temp_secret_key));
+        return -1;
+    }
+
+    crypto_memzero(temp_secret_key, sizeof(temp_secret_key));
 
     IP_Port ipp = {{{0}}};
 
     if (TCP_SERVER_HANDSHAKE_SIZE != net_send(con->con.ns, logger, con->con.sock, response, TCP_SERVER_HANDSHAKE_SIZE, &ipp, con->con.net_profile)) {
-        crypto_memzero(shared_key, sizeof(shared_key));
         return -1;
     }
 
@@ -61007,10 +61568,7 @@ static int handle_TCP_handshake(const Logger *logger, TCP_Secure_Connection *con
     netprof_record_packet(con->con.net_profile, 0x1a, TCP_SERVER_HANDSHAKE_SIZE, PACKET_DIRECTION_SEND);
     // --- END NEW ---
 
-    encrypt_precompute(plain, temp_secret_key, con->con.shared_key);
     con->status = TCP_STATUS_UNCONFIRMED;
-
-    crypto_memzero(shared_key, sizeof(shared_key));
 
     return 1;
 }
