@@ -2143,7 +2143,7 @@ typedef struct Shared_Key_Cache Shared_Key_Cache;
  * @param time Time object for retrieving current time.
  * @param self_secret_key Our own secret key of length CRYPTO_SECRET_KEY_SIZE,
  * it must not change during the lifetime of the cache.
- * @param timeout Number of milliseconds, after which a key should be evicted.
+ * @param timeout Number of seconds, after which a key should be evicted.
  * @param keys_per_slot There are 256 slots, this controls how many keys are stored per slot and the size of the cache.
  * @return nullptr on error.
  */
@@ -57826,6 +57826,7 @@ Shared_Key_Cache *shared_key_cache_new(const Mono_Time *time, const uint8_t *sel
     }
 
     res->self_secret_key = self_secret_key;
+    res->timeout = timeout;
     res->time = time;
     res->keys_per_slot = keys_per_slot;
     // We take one byte from the public key for each bucket and store keys_per_slot elements there
@@ -57886,8 +57887,7 @@ const uint8_t *shared_key_cache_lookup(Shared_Key_Cache *cache, const uint8_t pu
             continue;
         }
 
-        const bool timed_out = (bucket_start[i].time_last_requested + cache->timeout) < cur_time;
-        if (timed_out) {
+        if (mono_time_is_timeout(cache->time, bucket_start[i].time_last_requested, cache->timeout)) {
             shared_key_set_empty(&bucket_start[i]);
         }
     }
