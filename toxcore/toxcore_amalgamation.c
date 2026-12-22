@@ -2143,7 +2143,7 @@ typedef struct Shared_Key_Cache Shared_Key_Cache;
  * @param time Time object for retrieving current time.
  * @param self_secret_key Our own secret key of length CRYPTO_SECRET_KEY_SIZE,
  * it must not change during the lifetime of the cache.
- * @param timeout Number of milliseconds, after which a key should be evicted.
+ * @param timeout Number of seconds, after which a key should be evicted.
  * @param keys_per_slot There are 256 slots, this controls how many keys are stored per slot and the size of the cache.
  * @return nullptr on error.
  */
@@ -10091,11 +10091,14 @@ typedef enum Tox_Err_Group_Join {
 
 
 /**
- * Joins a group chat with specified Chat ID.
+ * Joins a group chat with specified Chat ID or reconnects to an existing group.
  *
  * This function creates a new group chat object, adds it to the chats array, and sends
  * a DHT announcement to find peers in the group associated with chat_id. Once a peer has been
  * found a join attempt will be initiated.
+ *
+ * If a group with the specified Chat ID already exists, this function will attempt
+ * to reconnect to the group and return its group number.
  *
  * @param chat_id The Chat ID of the group you wish to join. This must be TOX_GROUP_CHAT_ID_SIZE bytes.
  * @param password The password required to join the group. Set to NULL if no password is required.
@@ -10190,6 +10193,8 @@ typedef enum Tox_Err_Group_Reconnect {
  * @param group_number The group number of the group we wish to reconnect to.
  *
  * @return true on success.
+ *
+ * @deprecated Use `tox_group_join` instead.
  */
 bool tox_group_reconnect(Tox *tox, uint32_t group_number, Tox_Err_Group_Reconnect *error);
 
@@ -14011,11 +14016,15 @@ int gc_group_add(GC_Session *c, Group_Privacy_State privacy_state, const uint8_t
  *
  * Return group_number on success.
  * Return -1 if the group object fails to initialize.
- * Return -2 if chat_id is NULL or a group with chat_id already exists in the chats array.
+ * Return -2 if chat_id is NULL or a friend with chat_id as public key exists.
  * Return -3 if nick is too long.
  * Return -4 if nick is empty or nick length is zero.
  * Return -5 if there is an error setting the group password.
- * Return -6 if the Messenger friend connection fails to initialize.
+ * Return -6 if the Messenger friend connection fails to initialize, or if
+ *   reconnecting to an already joined group fails.
+ *
+ * If a group with `chat_id` already exists, this reconnects to it instead,
+ * see `gc_rejoin_group()`.
  */
 non_null(1, 2, 3) nullable(5)
 int gc_group_join(GC_Session *c, const uint8_t *chat_id, const uint8_t *nick, size_t nick_length, const uint8_t *passwd,
@@ -14031,14 +14040,15 @@ bool gc_disconnect_from_group(const GC_Session *c, GC_Chat *chat);
 
 /** @brief Disconnects from all peers in a group and attempts to reconnect.
  *
- * All self state and credentials are retained.
+ * All self state and credentials are retained, except that the group password
+ * is replaced if `passwd` is not NULL and `passwd_len` is greater than zero.
  *
  * Returns 0 on success.
  * Returns -1 if the group handler object or chat object is null.
  * Returns -2 if the Messenger friend connection fails to initialize.
  */
-non_null()
-int gc_rejoin_group(GC_Session *c, GC_Chat *chat);
+non_null(1, 2) nullable(3)
+int gc_rejoin_group(GC_Session *c, GC_Chat *chat, const uint8_t *passwd, uint16_t passwd_len);
 
 /** @brief Joins a group using the invite data received in a friend's group invite.
  *
@@ -14277,7 +14287,8 @@ bool gcc_handle_ack(const Logger *log, GC_Connection *gconn, uint64_t message_id
 
 /** @brief Sets the send_message_id and send_array_start for `gconn` to `id`.
  *
- * This should only be used to initialize a new lossless connection.
+ * This should only be used to initialize a new lossless connection or session.
+ * Messages still in the send array belong to the old one, so they are dropped.
  */
 non_null()
 void gcc_set_send_message_id(GC_Connection *gconn, uint64_t id);
@@ -18479,8 +18490,6 @@ void toxav_callback_video_receive_frame_pts(ToxAV *av, toxav_video_receive_frame
 
 
 
-
-
 typedef void toxav_video_receive_frame_h264_cb(ToxAV *av, uint32_t friend_number,
         const uint8_t *buf, const uint32_t buf_size, void *user_data);
 
@@ -18490,6 +18499,18 @@ typedef void toxav_video_receive_frame_h264_cb(ToxAV *av, uint32_t friend_number
  *
  */
 void toxav_callback_video_receive_frame_h264(ToxAV *av, toxav_video_receive_frame_h264_cb *callback, void *user_data);
+
+
+
+typedef void toxav_video_receive_frame_h264_pts_cb(ToxAV *av, uint32_t friend_number,
+        const uint8_t *buf, const uint32_t buf_size, void *user_data, uint64_t pts);
+
+
+/**
+ * Set the callback for the `video_receive_frame_h264_pts` event. Pass NULL to unset.
+ *
+ */
+void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_frame_h264_pts_cb *callback, void *user_data);
 
 
 /**
@@ -18770,6 +18791,21 @@ VPX_DL_BEST_QUALITY   (0)       deadline parameter analogous to VPx BEST QUALITY
 #define AV_BUFFERING_DELTA_MS 5
 #endif
 
+/*
+ * Video that is late by up to this many ms is still played.
+ * A skipped frame makes the H264 decoder show nothing until the next keyframe.
+ */
+#define VIDEO_LATE_PLAY_ALL_MS 300
+
+/*
+ * H264 receiver: detect a growing network queue from the frame timestamps.
+ * "queue delay" = how much later a frame arrives than the fastest frame of the last seconds.
+ */
+#define VIDEO_QUEUE_DELAY_SOFT_MS 80 // the queue starts to grow
+#define VIDEO_QUEUE_DELAY_HARD_MS 200 // the queue is long
+#define VIDEO_QUEUE_DELAY_BASE_WINDOW_MS 10000 // the fastest frame is searched in the last 10 to 20 seconds
+#define VIDEO_QUEUE_DELAY_VALID_MS 1000 // forget the queue delay when no complete frame came for this long
+
 #define GUESS_REMOTE_ENCODER_DELAY_MS 100 // guess how long the remote end took to encode 1 video frame in ms
 
 typedef enum PACKET_TOXAV_COMM_CHANNEL_FUNCTION {
@@ -18882,6 +18918,11 @@ typedef struct VCSession_s {
     x265_picture *h265_out_pic;
     int h265_enc_width;
     int h265_enc_height;
+    int h265_enc_fps; // frames per second that x265 was told (0 = not set yet, 20 is used)
+    float h265_fps_interval_ms; // smoothed time between two frames from the client
+    uint64_t h265_fps_last_frame_ts; // when the last frame came in
+    uint64_t h265_fps_last_change_ts; // when the encoder was last opened because of a new fps
+    uint32_t h265_fps_frames_counted; // frames seen since the last measurement start
 // ------ h265 encoder ------
 #endif
 
@@ -18911,7 +18952,7 @@ typedef struct VCSession_s {
     int32_t  last_seen_fragment_seqnum;
     uint16_t count_old_video_frames_seen;
     uint32_t last_requested_keyframe_ts;
-    uint32_t last_sent_keyframe_ts;
+    uint64_t last_sent_keyframe_ts; /* must be 64 bit, in 32 bit it wraps after 49.7 days uptime */
     uint32_t decoder_soft_deadline[VIDEO_DECODER_SOFT_DEADLINE_AUTOTUNE_ENTRIES];
     uint8_t  decoder_soft_deadline_index;
     uint32_t encoder_soft_deadline[VIDEO_ENCODER_SOFT_DEADLINE_AUTOTUNE_ENTRIES];
@@ -19008,6 +19049,18 @@ typedef struct VCSession_s {
     void *vcb_pts_user_data;
     toxav_video_receive_frame_h264_cb *vcb_h264;
     void *vcb_h264_user_data;
+    toxav_video_receive_frame_h264_pts_cb *vcb_h264_pts;
+    void *vcb_h264_pts_user_data;
+
+    /* queue delay detection (H264 receiver) */
+    uint32_t queue_delay_first_clock_difference; /* clock difference at the first frame of the call */
+    int32_t queue_delay_base_current; /* fastest frame in the current time window */
+    int32_t queue_delay_base_previous; /* fastest frame in the previous time window */
+    uint64_t queue_delay_window_start_ts; /* when the current time window started */
+    int32_t queue_delay_last[3]; /* queue delay in ms of the last 3 complete frames */
+    uint8_t queue_delay_last_index;
+    int32_t queue_delay_level; /* 0 = no queue, 1 = queue starts to grow, 2 = queue is long */
+    uint64_t queue_delay_level_ts; /* when queue_delay_level was last calculated */
 
     pthread_mutex_t queue_mutex[1];
 } VCSession;
@@ -19246,6 +19299,31 @@ struct ToxAVCall {
     uint32_t video_bit_rate_last_last_changed; // only for callback info
     uint32_t video_bit_rate_last_last_changed_cb_ts;
 
+    /* --- H264 bandwidth control (sender side), see h264_bw_on_report() in toxav.c --- */
+    uint64_t h264_bw_last_change_ts; /* when the bitrate was last lowered */
+    float h264_bw_loss_average; /* smoothed loss in percent */
+    uint64_t h264_bw_last_drain_ts; /* when the last drain was started */
+    uint64_t h264_bw_memory_ts; /* when h264_bw_working_rate was last set */
+    uint32_t h264_bw_working_rate; /* bitrate that the network could carry, 0 = not known */
+    uint32_t h264_bw_hold_ms; /* how long to stay below the working rate before trying more */
+    uint32_t h264_bw_rate_history[8]; /* the bitrate at the time of the last 8 reports (about 1.5 seconds) */
+    uint8_t h264_bw_rate_history_index;
+    bool h264_bw_draining; /* true: the bitrate is very low to empty the network queue */
+    bool h264_bw_ramping; /* true: going back up quickly after a drain */
+    int32_t h264_bw_prev_loss[2]; /* loss in percent of the 2 reports before the current one */
+    uint64_t h264_bw_last_report_ts; /* when the last loss report arrived */
+    uint64_t h264_bw_last_clean_report_ts; /* when the last report without loss arrived */
+    uint64_t h264_bw_last_silence_ts; /* when missing reports last lowered the bitrate */
+    uint64_t h264_bw_last_frame_ts; /* when we last sent a video frame */
+    uint32_t h264_bw_silence_count; /* how often missing reports lowered the bitrate since the last report */
+    uint64_t h264_bw_silence_extra_until_ts; /* until then wait longer before missing reports count */
+    bool h264_bw_silence_started_drain; /* true: the active drain was started by missing reports */
+    uint32_t h264_bw_saved_rate; /* the values from before missing reports lowered the bitrate */
+    uint32_t h264_bw_saved_working_rate;
+    uint32_t h264_bw_saved_hold_ms;
+    uint64_t h264_bw_saved_last_drain_ts;
+    uint64_t h264_bw_saved_memory_ts;
+
     uint64_t last_incoming_video_frame_rtimestamp;
     uint64_t last_incoming_video_frame_ltimestamp;
 
@@ -19306,6 +19384,8 @@ struct ToxAV {
     void *vcb_pts_user_data;
     toxav_video_receive_frame_h264_cb *vcb_h264;
     void *vcb_h264_user_data;
+    toxav_video_receive_frame_h264_pts_cb *vcb_h264_pts;
+    void *vcb_h264_pts_user_data;
     /* Bit rate control callback */
     toxav_bit_rate_status_cb *bcb;
     void *bcb_user_data;
@@ -23975,6 +24055,10 @@ void kill_dht(DHT *dht)
     networking_registerhandler(dht->net, NET_PACKET_LAN_DISCOVERY, nullptr, nullptr);
     cryptopacket_registerhandler(dht, CRYPTO_PACKET_NAT_PING, nullptr, nullptr);
 
+#ifdef CHECK_ANNOUNCE_NODE
+    networking_registerhandler(dht->net, NET_PACKET_DATA_SEARCH_RESPONSE, nullptr, nullptr);
+#endif /* CHECK_ANNOUNCE_NODE */
+
     shared_key_cache_free(dht->shared_keys_recv);
     shared_key_cache_free(dht->shared_keys_sent);
     ping_array_kill(dht->dht_ping_array);
@@ -25135,6 +25219,9 @@ static int tcp_relay_node_callback(void *object, uint32_t number, const IP_Port 
             return friend_add_tcp_relay(fr_c, number, ip_port, public_key);
         }
 
+        // Save the relay for the connection, which starts on the next iteration.
+        // The friend sends the relays again only 30 seconds later.
+        friend_add_tcp_relay(fr_c, number, ip_port, public_key);
         return add_tcp_relay(fr_c->net_crypto, ip_port, public_key);
     } else {
         return -1;
@@ -38411,7 +38498,7 @@ int gc_group_add(GC_Session *c, Group_Privacy_State privacy_state, const uint8_t
 int gc_group_join(GC_Session *c, const uint8_t *chat_id, const uint8_t *nick, size_t nick_length, const uint8_t *passwd,
                   uint16_t passwd_len)
 {
-    if (chat_id == nullptr || group_exists(c, chat_id) || getfriend_id(c->messenger, chat_id) != -1) {
+    if (chat_id == nullptr) {
         return -2;
     }
 
@@ -38421,6 +38508,18 @@ int gc_group_join(GC_Session *c, const uint8_t *chat_id, const uint8_t *nick, si
 
     if (nick == nullptr || nick_length == 0) {
         return -4;
+    }
+
+    GC_Chat *existing_group = gc_get_group_by_public_key(c, chat_id);
+
+    // If we're already in the group we try to reconnect to it
+    if (existing_group != nullptr) {
+        const int ret = gc_rejoin_group(c, existing_group, passwd, passwd_len);
+        return ret != 0 ? -6 : existing_group->group_number;
+    }
+
+    if (getfriend_id(c->messenger, chat_id) != -1) {
+        return -2;
     }
 
     const int group_number = create_new_group(c, nick, nick_length, false, GI_PUBLIC);
@@ -38479,10 +38578,16 @@ bool gc_disconnect_from_group(const GC_Session *c, GC_Chat *chat)
     return true;
 }
 
-int gc_rejoin_group(GC_Session *c, GC_Chat *chat)
+int gc_rejoin_group(GC_Session *c, GC_Chat *chat, const uint8_t *passwd, uint16_t passwd_len)
 {
     if (c == nullptr || chat == nullptr) {
         return -1;
+    }
+
+    if (passwd != nullptr && passwd_len > 0) {
+        if (!set_gc_password_local(chat, passwd, passwd_len)) {
+            LOGGER_WARNING(chat->log, "Failed to set new password during reconnect.");
+        }
     }
 
     chat->time_connected = 0;
@@ -39577,6 +39682,15 @@ uint16_t gcc_get_array_index(uint64_t message_id)
 
 void gcc_set_send_message_id(GC_Connection *gconn, uint64_t id)
 {
+    /* A new connection or session starts the message ids over. Messages
+     * still in the send array belong to the old session: drop them, or
+     * their old entries would block the reused ids and sending would stall.
+     */
+    for (uint16_t i = 0; i < GCC_BUFFER_SIZE; ++i)
+    {
+        clear_array_entry(&gconn->send_array[i]);
+    }
+
     gconn->send_message_id = id;
     gconn->send_array_start = id % GCC_BUFFER_SIZE;
 }
@@ -46825,12 +46939,13 @@ Messenger *new_messenger(Mono_Time *mono_time, const Random *rng, const Network 
             m->onion == nullptr || m->onion_a == nullptr || m->onion_c == nullptr || m->fr_c == nullptr) {
         kill_onion(m->onion);
         kill_onion_announce(m->onion_a);
+        /* Friend connections use the onion client, so they must be killed first. */
+        kill_friend_connections(m->fr_c);
         kill_onion_client(m->onion_c);
 #ifndef VANILLA_NACL
         kill_gca(m->group_announce);
 #endif /* VANILLA_NACL */
         netprof_kill(m->tcp_np);
-        kill_friend_connections(m->fr_c);
         kill_announcements(m->announce);
         kill_forwarding(m->forwarding);
         kill_net_crypto(m->net_crypto);
@@ -46850,9 +46965,10 @@ Messenger *new_messenger(Mono_Time *mono_time, const Random *rng, const Network 
     if (m->group_handler == nullptr) {
         kill_onion(m->onion);
         kill_onion_announce(m->onion_a);
+        /* Friend connections use the onion client, so they must be killed first. */
+        kill_friend_connections(m->fr_c);
         kill_onion_client(m->onion_c);
         kill_gca(m->group_announce);
-        kill_friend_connections(m->fr_c);
         kill_announcements(m->announce);
         kill_forwarding(m->forwarding);
         kill_net_crypto(m->net_crypto);
@@ -47843,7 +47959,8 @@ static int add_ip_port_connection(Net_Crypto *c, int crypt_connection_id, const 
     }
 
     if (net_family_is_ipv4(ip_port->ip.family)) {
-        if (!ipport_equal(ip_port, &conn->ip_portv4) && !ip_is_lan(&conn->ip_portv4.ip)) {
+        if (!ipport_equal(ip_port, &conn->ip_portv4)
+                && (!ip_is_lan(&conn->ip_portv4.ip) || ip_is_lan(&ip_port->ip))) {
             if (!bs_list_add(&c->ip_port_list, (const uint8_t *)ip_port, crypt_connection_id)) {
                 return -1;
             }
@@ -57070,6 +57187,18 @@ static void seed_all_friend_lookups(Onion_Client *onion_c)
 #define ONION_CONNECTION_SECONDS 3
 #define ONION_CONNECTED_TIMEOUT 10
 
+/** @brief Check whether the onion paths get answers.
+ *
+ * Friend searches need this, but not an announcement of our own, so they can
+ * start before we are online.
+ */
+non_null()
+static bool onion_paths_work(const Onion_Client *onion_c)
+{
+    return onion_c->path_nodes_index != 0
+           && !mono_time_is_timeout(onion_c->mono_time, onion_c->last_packet_recv, ONION_OFFLINE_TIMEOUT);
+}
+
 Onion_Connection_Status onion_connection_status(const Onion_Client *onion_c, bool lan_only_is_online)
 {
     if (onion_c->onion_connected >= ONION_CONNECTION_SECONDS) {
@@ -57162,11 +57291,14 @@ void do_onion_client(Onion_Client *onion_c)
          * path that lets TCP-only public starts approach the 5 s average /
          * 20 s soft target instead of waiting for the normal populate timer.
          */
+        const bool paths_work = onion_paths_work(onion_c);
+
         for (unsigned i = 0; i < onion_c->num_friends; ++i) {
             const Onion_Friend *o_friend = &onion_c->friends_list[i];
 
-            if (o_friend->is_valid && !o_friend->is_online
-                    && (o_friend->lookup_seed_pending || onion_friend_startup_active(o_friend, now))) {
+            if (paths_work
+                    || (o_friend->is_valid && !o_friend->is_online
+                        && (o_friend->lookup_seed_pending || onion_friend_startup_active(o_friend, now)))) {
                 do_friend(onion_c, i);
             }
         }
@@ -57826,6 +57958,7 @@ Shared_Key_Cache *shared_key_cache_new(const Mono_Time *time, const uint8_t *sel
     }
 
     res->self_secret_key = self_secret_key;
+    res->timeout = timeout;
     res->time = time;
     res->keys_per_slot = keys_per_slot;
     // We take one byte from the public key for each bucket and store keys_per_slot elements there
@@ -57886,8 +58019,7 @@ const uint8_t *shared_key_cache_lookup(Shared_Key_Cache *cache, const uint8_t pu
             continue;
         }
 
-        const bool timed_out = (bucket_start[i].time_last_requested + cache->timeout) < cur_time;
-        if (timed_out) {
+        if (mono_time_is_timeout(cache->time, bucket_start[i].time_last_requested, cache->timeout)) {
             shared_key_set_empty(&bucket_start[i]);
         }
     }
@@ -66347,7 +66479,7 @@ bool tox_group_reconnect(Tox *tox, uint32_t group_number, Tox_Err_Group_Reconnec
         return false;
     }
 
-    const int ret = gc_rejoin_group(tox->m->group_handler, chat);
+    const int ret = gc_rejoin_group(tox->m->group_handler, chat, nullptr, 0);
     tox_unlock(tox);
 
     switch (ret) {
@@ -75386,6 +75518,28 @@ static inline bool jbuf_is_empty(struct TSBuffer *q)
     return res;
 }
 
+/*
+ * Give one decoded audio frame (it is in ac->temp_audio_buffer) to the client.
+ *
+ * sample_count: number of samples per channel, must be 0 or more
+ * pts: record timestamp of this frame, or 0 if it is not known
+ */
+static void deliver_audio_frame(ACSession *ac, int sample_count, uint64_t pts)
+{
+    if (ac->acb_pts)
+    {
+        ac->lp_frame_duration = (sample_count * 1000) / ac->lp_sampling_rate;
+        ac->acb_pts(ac->av, ac->friend_number, ac->temp_audio_buffer, sample_count, ac->lp_channel_count,
+                    ac->lp_sampling_rate, ac->acb_pts_user_data, pts);
+    }
+    else if (ac->acb)
+    {
+        ac->lp_frame_duration = (sample_count * 1000) / ac->lp_sampling_rate;
+        ac->acb(ac->av, ac->friend_number, ac->temp_audio_buffer, sample_count, ac->lp_channel_count,
+                ac->lp_sampling_rate, ac->acb_user_data);
+    }
+}
+
 uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timestamp, uint64_t *v_r_timestamp,
                    uint64_t *v_l_timestamp,
                    int64_t *timestamp_difference_adjustment_for_audio,
@@ -75433,14 +75587,49 @@ uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timesta
         if (rc == AUDIO_LOST_FRAME_INDICATOR) {
             LOGGER_API_DEBUG(ac->tox, "OPUS correction for lost frame (3)");
 
-            if (ac->lp_sampling_rate > 0) {
+            // the sampling rate comes from the network, so it can be any value.
+            // without this check opus would write behind the end of temp_audio_buffer
+            if ((ac->lp_sampling_rate > 0) && (ac->lp_sampling_rate <= AUDIO_MAX_SAMPLING_RATE))
+            {
                 int fs = (ac->lp_sampling_rate * ac->lp_frame_duration) / 1000;
-                rc = opus_decode(ac->decoder, NULL, 0, ac->temp_audio_buffer, fs, 1);
+                const uint8_t *fec_data = NULL; // NULL: opus has to guess the lost audio
+                int fec_length = 0;
+
+                // the packet after the gap can hold a low quality copy (FEC) of the lost audio.
+                // the first 4 bytes are the sampling rate, the opus data starts after that
+                if ((msg != NULL) && (msg->len > 4))
+                {
+                    fec_data = msg->data + 4;
+                    fec_length = msg->len - 4;
+                }
+
+                // last parameter 1: decode the FEC copy. if there is none, opus guesses the audio
+                rc = opus_decode(ac->decoder, fec_data, fec_length, ac->temp_audio_buffer, fs, 1);
+            }
+            else
+            {
+                // report an error, then no audio is given to the client
+                rc = OPUS_BAD_ARG;
             }
 
-            free(msg);
-            msg = NULL;
-        } else {
+            if (rc < 0)
+            {
+                LOGGER_API_WARNING(ac->tox, "Audio concealment error: %s", opus_strerror(rc));
+            }
+            else
+            {
+                // the record timestamp of a lost frame is not known, so use 0
+                deliver_audio_frame(ac, rc, 0);
+            }
+        }
+
+        // "msg" is the good packet that came after the gap. it must be played also.
+        if (msg == NULL)
+        {
+            return ret_value;
+        }
+        else
+        {
 
             int use_fec = 0;
             /* TODO: check if we have the full data of this frame */
@@ -75522,17 +75711,7 @@ uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timesta
         if (rc < 0) {
             LOGGER_API_WARNING(ac->tox, "Decoding error: %s", opus_strerror(rc));
         } else {
-            if (ac->acb_pts) {
-                ac->lp_frame_duration = (rc * 1000) / ac->lp_sampling_rate;
-                ac->acb_pts(ac->av, ac->friend_number, ac->temp_audio_buffer, rc, ac->lp_channel_count,
-                        ac->lp_sampling_rate, ac->acb_pts_user_data, header_pts_saved);
-                return ret_value;
-            } else if (ac->acb) {
-                ac->lp_frame_duration = (rc * 1000) / ac->lp_sampling_rate;
-                ac->acb(ac->av, ac->friend_number, ac->temp_audio_buffer, rc, ac->lp_channel_count,
-                        ac->lp_sampling_rate, ac->acb_user_data);
-                return ret_value;
-            }
+            deliver_audio_frame(ac, rc, header_pts_saved);
         }
 
         return ret_value;
@@ -75849,9 +76028,10 @@ static bool reconfigure_audio_decoder(ACSession *ac, int32_t sampling_rate, int8
  */
 
 typedef struct BWCCycle {
-    uint32_t last_recv_timestamp; /* Last recv update time stamp */
-    uint32_t last_sent_timestamp; /* Last sent update time stamp */
-    uint32_t last_refresh_timestamp; /* Last refresh time stamp */
+    /* these must be 64 bit, in 32 bit they wrap after 49.7 days uptime */
+    uint64_t last_recv_timestamp; /* Last recv update time stamp */
+    uint64_t last_sent_timestamp; /* Last sent update time stamp */
+    uint64_t last_refresh_timestamp; /* Last refresh time stamp */
 
     uint32_t lost;
     uint32_t recv;
@@ -76861,24 +77041,33 @@ int groupchat_disable_av(const Group_Chats *g_c, uint32_t groupnumber)
     const int numpeers = group_number_peers(g_c, groupnumber, false);
 
     if (numpeers < 0) {
-        kill_group_av(group_av);
+        /* The peer count is unknown, so no peers were cleared. The groupchat
+         * still points at the A/V object, so it must stay alive.
+         */
         return -1;
     }
 
     for (uint32_t i = 0; i < numpeers; ++i) {
-        group_av_peer_delete(group_av, groupnumber, group_peer_get_object(g_c, groupnumber, i));
+        /* Detach the peer object from the groupchat before deleting it, so
+         * nothing can reach it after it has been freed.
+         */
+        void *peer_object = group_peer_get_object(g_c, groupnumber, i);
         group_peer_set_object(g_c, groupnumber, i, nullptr);
+        group_av_peer_delete(group_av, groupnumber, peer_object);
     }
-
-    kill_group_av(group_av);
 
     if (group_set_object(g_c, groupnumber, nullptr) == -1
             || callback_groupchat_peer_new(g_c, groupnumber, nullptr) == -1
             || callback_groupchat_peer_delete(g_c, groupnumber, nullptr) == -1
             || callback_groupchat_delete(g_c, groupnumber, nullptr) == -1) {
+        /* Clearing failed and the groupchat may still reference the A/V
+         * object, so it must not be freed here.
+         */
         return -1;
     }
 
+    /* Every clear step succeeded, so it is now safe to free the A/V object. */
+    kill_group_av(group_av);
     return 0;
 }
 
@@ -79119,6 +79308,8 @@ NEW_MULTIPARTED:
             LOGGER_API_WARNING(tox, "Packet too long for buffer: offset %u + len %u > total %u",
                             (unsigned)header.offset_lower, (unsigned)(length - RTP_HEADER_SIZE),
                             (unsigned)header.data_length_lower);
+            // always unlock before leaving, otherwise ending the call blocks forever
+            pthread_mutex_unlock(endcall_mutex);
             return;
         }
 
@@ -79506,6 +79697,7 @@ static int callback_end(void *toxav_inst, MSICall *call);
 static int callback_error(void *toxav_inst, MSICall *call);
 static int callback_capabilites(void *toxav_inst, MSICall *call);
 
+static void h264_bw_check_silence(ToxAVCall *call);
 static bool audio_bit_rate_invalid(uint32_t bit_rate);
 static bool video_bit_rate_invalid(uint32_t bit_rate);
 static bool invoke_call_state_callback(ToxAV *av, uint32_t friend_number, uint32_t state);
@@ -81066,6 +81258,8 @@ bool toxav_video_send_frame_age(ToxAV *av, uint32_t friend_number, uint16_t widt
     pthread_mutex_unlock(call->toxav_call_mutex);
 
     pthread_mutex_lock(call->toxav_call_mutex);
+    h264_bw_check_silence(call);
+
     // HINT: auto switch encoder, if we got capabilities packet from friend ------
     if ((call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_VP8)
             || (call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_VP9)) {
@@ -81428,6 +81622,9 @@ bool toxav_video_send_frame_h264_age(ToxAV *av, uint32_t friend_number, uint16_t
 
     // HINT: auto switch encoder, if we got capabilities packet from friend ------
 
+    pthread_mutex_lock(call->toxav_call_mutex);
+    h264_bw_check_silence(call);
+    pthread_mutex_unlock(call->toxav_call_mutex);
 
     if ((call->video_bit_rate_last_last_changed_cb_ts + 500) < current_time_monotonic(av->toxav_mono_time)) {
         if (call->video_bit_rate_last_last_changed != call->video_bit_rate) {
@@ -81540,12 +81737,513 @@ void toxav_callback_video_receive_frame_h264(ToxAV *av, toxav_video_receive_fram
     pthread_mutex_unlock(av->mutex);
 }
 
+void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_frame_h264_pts_cb *callback, void *user_data)
+{
+    pthread_mutex_lock(av->mutex);
+    av->vcb_h264_pts = callback;
+    av->vcb_h264_pts_user_data = user_data;
+    pthread_mutex_unlock(av->mutex);
+}
 
 /*******************************************************************************
  *
  * :: Internal
  *
  ******************************************************************************/
+/*
+ * ---------------------------------------------------------------------------
+ * H264 bandwidth control (sender side)
+ *
+ * Input:  the loss value of each report from the receiver (about 4 to 5 per second)
+ * Output: call->video_bit_rate
+ *
+ * Rules:
+ *  - no loss: raise the bitrate by 6%.
+ *  - some loss over a longer time: lower the bitrate by 15%, at most once per second.
+ *  - loss 40% or more: the network queue is long, or the video is late at the receiver.
+ *    "drain": go very low to empty the queue, then go back up quickly to the bitrate
+ *    that worked before. stay there for some seconds, then go up slowly.
+ *  - loss 20% or more: the queue starts to grow. go back to the bitrate that worked before.
+ *  - loss between 20% and 90% counts only when 2 of the last 3 reports had it.
+ *    1 bad report alone is most likely random packet loss.
+ *  - no reports at all: the receiver can not play any video. also "drain".
+ * ---------------------------------------------------------------------------
+ */
+#define H264_BW_LOSS_CLEAN_PERCENT 2 // below this a report counts as "no loss"
+#define H264_BW_AVG_LOSS_CUT_PERCENT 5.0f // smoothed loss that lowers the bitrate
+#define H264_BW_AVG_LOSS_HOLD_PERCENT 2.0f // smoothed loss that stops raising the bitrate
+#define H264_BW_LOSS_SOFT_PERCENT 20 // the queue starts to grow
+#define H264_BW_LOSS_HARD_PERCENT 40 // the queue is long
+#define H264_BW_LOSS_REAL_PERCENT 75 // more than the receiver reports for a queue alone
+#define H264_BW_LOSS_LATE_PERCENT 90 // the video is late at the receiver
+#define H264_BW_HOLD_MIN_MS 3000 // stay below the working rate at least this long
+#define H264_BW_HOLD_MAX_MS 16000
+#define H264_BW_DRAIN_AGAIN_MS 20000 // 2 drains inside of this time: use a longer hold time
+#define H264_BW_MEMORY_MS 60000 // how long the working rate is remembered
+#define H264_BW_SILENCE_BASE_MS 1000 // no report for this long means "silence"
+#define H264_BW_SILENCE_REPEAT_MS 500 // go down again when the silence goes on for this long
+#define H264_BW_SILENCE_ARMED_MS 5000 // only when a report without loss came in this time before
+#define H264_BW_SILENCE_FALSE_ALARM_MS 400 // a clean report this soon after "silence" means: false alarm
+#define H264_BW_SILENCE_EXTRA_MS 1000 // after a false alarm wait this much longer ...
+#define H264_BW_SILENCE_EXTRA_TIME_MS 30000 // ... for this long
+
+/* return true if the H264 bandwidth control is in charge of this call */
+static bool h264_bw_is_used(const ToxAVCall *call)
+{
+    if (call->video == NULL)
+    {
+        return false;
+    }
+
+    if (call->video_bit_rate == 0)
+    {
+        // video sending is turned off
+        return false;
+    }
+
+    if (call->video->video_bitrate_autoset == 0)
+    {
+        // client does not want bitrate autoset
+        return false;
+    }
+
+    if (call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_H264)
+    {
+        return true;
+    }
+
+    if (call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_H265)
+    {
+        return true;
+    }
+
+    return false;
+}
+
+/* set a new video bitrate, and keep it inside of the allowed range */
+static void h264_bw_set_rate(ToxAVCall *call, uint32_t new_rate)
+{
+    if (new_rate < VIDEO_BITRATE_MIN_AUTO_VALUE_H264)
+    {
+        new_rate = VIDEO_BITRATE_MIN_AUTO_VALUE_H264;
+    }
+    else if (new_rate > VIDEO_BITRATE_MAX_AUTO_VALUE_H264)
+    {
+        new_rate = VIDEO_BITRATE_MAX_AUTO_VALUE_H264;
+    }
+
+    if (new_rate > (uint32_t)call->video->video_max_bitrate)
+    {
+        new_rate = (uint32_t)call->video->video_max_bitrate;
+    }
+
+    if (new_rate < (uint32_t)call->video->video_min_bitrate)
+    {
+        new_rate = (uint32_t)call->video->video_min_bitrate;
+    }
+
+    call->video_bit_rate = new_rate;
+    call->video_bit_rate_not_yet_set = new_rate;
+}
+
+/*
+ * start a drain: go down to 30% of the bitrate that we think the network can carry.
+ * the network queue gets empty quickly that way.
+ */
+static void h264_bw_start_drain(ToxAVCall *call, uint64_t now_ms, uint32_t working_rate)
+{
+    if (!call->h264_bw_draining)
+    {
+        if ((call->h264_bw_last_drain_ts != 0)
+                && ((now_ms - call->h264_bw_last_drain_ts) < H264_BW_DRAIN_AGAIN_MS))
+        {
+            // 2 drains shortly after another: wait longer before trying a higher bitrate again
+            call->h264_bw_hold_ms = call->h264_bw_hold_ms * 2;
+
+            if (call->h264_bw_hold_ms > H264_BW_HOLD_MAX_MS)
+            {
+                call->h264_bw_hold_ms = H264_BW_HOLD_MAX_MS;
+            }
+        }
+        else
+        {
+            call->h264_bw_hold_ms = H264_BW_HOLD_MIN_MS;
+        }
+
+        call->h264_bw_last_drain_ts = now_ms;
+    }
+
+    call->h264_bw_working_rate = working_rate;
+    call->h264_bw_memory_ts = now_ms;
+    call->h264_bw_draining = true;
+    call->h264_bw_ramping = false;
+    call->h264_bw_last_change_ts = now_ms;
+    h264_bw_set_rate(call, (working_rate * 3) / 10);
+}
+
+/* a drain is active and the problem is still there: go down more */
+static void h264_bw_drain_more(ToxAVCall *call, uint64_t now_ms)
+{
+    call->h264_bw_working_rate = (call->h264_bw_working_rate * 8) / 10;
+    call->h264_bw_last_change_ts = now_ms;
+    h264_bw_set_rate(call, (call->h264_bw_working_rate * 3) / 10);
+}
+
+/* go up by 25%, but not higher than 85% of the working rate. return true if there was room to go up */
+static bool h264_bw_ramp_step(ToxAVCall *call)
+{
+    const uint32_t target = (call->h264_bw_working_rate * 85) / 100;
+
+    if ((call->video_bit_rate + 1) >= target)
+    {
+        return false;
+    }
+
+    uint32_t new_rate = (call->video_bit_rate * 125) / 100;
+
+    if (new_rate > target)
+    {
+        new_rate = target;
+    }
+
+    h264_bw_set_rate(call, new_rate);
+    return true;
+}
+
+/*
+ * a loss report arrived from the receiver.
+ * loss: 0.0 = nothing lost, 1.0 = everything lost
+ * must be called with call->toxav_call_mutex locked
+ */
+static void h264_bw_on_report(ToxAVCall *call, float loss)
+{
+    // make sure that a broken value can do no harm
+    if (!(loss >= 0.0f))
+    {
+        loss = 0.0f;
+    }
+    else if (loss > 1.0f)
+    {
+        loss = 1.0f;
+    }
+
+    const uint64_t now_ms = current_time_monotonic(call->av->toxav_mono_time);
+    const uint32_t rate = call->video_bit_rate;
+    const int32_t loss_percent = (int32_t)(loss * 100.0f);
+    const bool first_after_silence = (call->h264_bw_silence_count > 0);
+    const bool silence_was_false_alarm = (call->h264_bw_silence_count == 1)
+                                         && call->h264_bw_silence_started_drain
+                                         && (loss_percent < H264_BW_LOSS_CLEAN_PERCENT)
+                                         && ((now_ms - call->h264_bw_last_silence_ts) < H264_BW_SILENCE_FALSE_ALARM_MS);
+
+    call->h264_bw_last_report_ts = now_ms;
+    call->h264_bw_silence_count = 0;
+
+    if (silence_was_false_alarm)
+    {
+        // a report came right after we lowered the bitrate and it shows no loss:
+        // only some reports got lost on the way. undo everything, and wait longer the next time
+        call->h264_bw_draining = false;
+        call->h264_bw_ramping = false;
+        call->h264_bw_working_rate = call->h264_bw_saved_working_rate;
+        call->h264_bw_hold_ms = call->h264_bw_saved_hold_ms;
+        call->h264_bw_last_drain_ts = call->h264_bw_saved_last_drain_ts;
+        call->h264_bw_memory_ts = call->h264_bw_saved_memory_ts;
+        call->h264_bw_last_change_ts = now_ms;
+        call->h264_bw_last_clean_report_ts = now_ms;
+        call->h264_bw_silence_extra_until_ts = now_ms + H264_BW_SILENCE_EXTRA_TIME_MS;
+        h264_bw_set_rate(call, call->h264_bw_saved_rate);
+        return;
+    }
+
+    if (loss_percent < H264_BW_LOSS_CLEAN_PERCENT)
+    {
+        call->h264_bw_last_clean_report_ts = now_ms;
+    }
+
+    if (first_after_silence)
+    {
+        // this report is about the time when we already had lowered the bitrate. do not use it
+        call->h264_bw_loss_average = 0.0f;
+        return;
+    }
+
+    call->h264_bw_loss_average = (call->h264_bw_loss_average * 0.7f) + ((float)loss_percent * 0.3f);
+
+    // count how many of the last 3 reports (with this one) had a high loss
+    int high_loss_reports = 0;
+
+    if (loss_percent >= H264_BW_LOSS_SOFT_PERCENT)
+    {
+        high_loss_reports++;
+    }
+
+    if (call->h264_bw_prev_loss[0] >= H264_BW_LOSS_SOFT_PERCENT)
+    {
+        high_loss_reports++;
+    }
+
+    if (call->h264_bw_prev_loss[1] >= H264_BW_LOSS_SOFT_PERCENT)
+    {
+        high_loss_reports++;
+    }
+
+    call->h264_bw_prev_loss[1] = call->h264_bw_prev_loss[0];
+    call->h264_bw_prev_loss[0] = loss_percent;
+
+    const uint64_t ms_since_change = now_ms - call->h264_bw_last_change_ts;
+
+    // the bitrate that we used about 1.5 seconds ago. the network could most likely carry that
+    uint32_t older_rate = call->h264_bw_rate_history[call->h264_bw_rate_history_index];
+
+    if ((older_rate == 0) || (older_rate > rate))
+    {
+        older_rate = rate;
+    }
+
+    call->h264_bw_rate_history[call->h264_bw_rate_history_index] = rate;
+    call->h264_bw_rate_history_index = (call->h264_bw_rate_history_index + 1) % 8;
+
+    // ---------- a drain is active ----------
+    if (call->h264_bw_draining)
+    {
+        if ((loss_percent < H264_BW_LOSS_CLEAN_PERCENT) && (ms_since_change >= 400))
+        {
+            // the queue is empty again: go back up quickly
+            call->h264_bw_draining = false;
+            call->h264_bw_ramping = true;
+            call->h264_bw_last_change_ts = now_ms;
+            call->h264_bw_loss_average = 0.0f;
+            h264_bw_ramp_step(call);
+        }
+        else if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (ms_since_change >= 1000))
+        {
+            h264_bw_drain_more(call, now_ms);
+        }
+
+        return;
+    }
+
+    // ---------- 1 bad report alone ----------
+    if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (loss_percent < H264_BW_LOSS_LATE_PERCENT)
+            && (high_loss_reports < 2))
+    {
+        // this is most likely random packet loss: wait for the next report
+        return;
+    }
+
+    // ---------- the queue starts to grow ----------
+    if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (loss_percent < H264_BW_LOSS_HARD_PERCENT))
+    {
+        if (call->h264_bw_ramping || (ms_since_change >= 400))
+        {
+            // go down by 15%, or back to the bitrate from 1.5 seconds ago if that is lower
+            uint32_t new_rate = (rate * 85) / 100;
+
+            if (((older_rate * 95) / 100) < new_rate)
+            {
+                new_rate = (older_rate * 95) / 100;
+            }
+
+            const bool memory_is_old = (call->h264_bw_memory_ts == 0)
+                                       || ((now_ms - call->h264_bw_memory_ts) > H264_BW_MEMORY_MS);
+            const uint32_t new_working_rate = (new_rate * 10) / 9;
+
+            if (call->h264_bw_ramping || memory_is_old || (call->h264_bw_working_rate == 0)
+                    || (new_working_rate < call->h264_bw_working_rate))
+            {
+                call->h264_bw_working_rate = new_working_rate;
+            }
+
+            if (call->h264_bw_hold_ms == 0)
+            {
+                call->h264_bw_hold_ms = H264_BW_HOLD_MIN_MS;
+            }
+
+            call->h264_bw_ramping = false;
+            call->h264_bw_memory_ts = now_ms;
+            call->h264_bw_last_change_ts = now_ms;
+            call->h264_bw_loss_average = 0.0f;
+            h264_bw_set_rate(call, new_rate);
+        }
+
+        return;
+    }
+
+    // ---------- the queue is long, or the video is already late: drain ----------
+    if (loss_percent >= H264_BW_LOSS_HARD_PERCENT)
+    {
+        if (ms_since_change >= 500)
+        {
+            uint32_t working_rate;
+
+            if (loss_percent >= H264_BW_LOSS_LATE_PERCENT)
+            {
+                // this loss value is not real, it only says "late". guess 70% of the older bitrate
+                working_rate = (older_rate * 7) / 10;
+            }
+            else if (loss_percent >= H264_BW_LOSS_REAL_PERCENT)
+            {
+                // so much is really lost: the network got a lot slower. guess 50% of the older bitrate
+                working_rate = older_rate / 2;
+            }
+            else
+            {
+                // most likely the receiver tells us about a long queue: the older bitrate was ok
+                working_rate = older_rate;
+            }
+
+            if (working_rate < ((rate * 3) / 10))
+            {
+                working_rate = (rate * 3) / 10;
+            }
+
+            h264_bw_start_drain(call, now_ms, working_rate);
+            call->h264_bw_loss_average = 0.0f;
+        }
+
+        return;
+    }
+
+    // ---------- some loss over a longer time ----------
+    if (call->h264_bw_loss_average >= H264_BW_AVG_LOSS_CUT_PERCENT)
+    {
+        if (ms_since_change >= 1000)
+        {
+            call->h264_bw_ramping = false;
+            call->h264_bw_last_change_ts = now_ms;
+            call->h264_bw_loss_average = 0.0f;
+            h264_bw_set_rate(call, (rate * 85) / 100);
+        }
+
+        return;
+    }
+
+    if ((loss_percent >= H264_BW_LOSS_CLEAN_PERCENT)
+            || (call->h264_bw_loss_average >= H264_BW_AVG_LOSS_HOLD_PERCENT))
+    {
+        // not clean enough to raise the bitrate
+        return;
+    }
+
+    // ---------- no loss: raise the bitrate ----------
+    if (call->h264_bw_ramping)
+    {
+        if (h264_bw_ramp_step(call))
+        {
+            return;
+        }
+
+        // arrived at 85% of the working rate
+        call->h264_bw_ramping = false;
+        call->h264_bw_last_change_ts = now_ms;
+        return;
+    }
+
+    if (ms_since_change < 500)
+    {
+        return;
+    }
+
+    uint32_t step = (rate * 6) / 100;
+
+    if (step < 20)
+    {
+        step = 20;
+    }
+
+    const bool have_memory = (call->h264_bw_working_rate > 0) && (call->h264_bw_memory_ts != 0)
+                             && ((now_ms - call->h264_bw_memory_ts) < H264_BW_MEMORY_MS);
+
+    if (have_memory && (rate < ((call->h264_bw_working_rate * 115) / 100)))
+    {
+        // near the bitrate where the last problem was: wait, then go up slowly
+        if (ms_since_change < call->h264_bw_hold_ms)
+        {
+            return;
+        }
+
+        step = rate / 100;
+
+        if (step < 4)
+        {
+            step = 4;
+        }
+    }
+
+    h264_bw_set_rate(call, rate + step);
+}
+
+/*
+ * check if the reports from the receiver stopped. call this for every video frame that is sent.
+ * when the receiver can not play any video (because it is late) it also sends no reports.
+ * must be called with call->toxav_call_mutex locked
+ */
+static void h264_bw_check_silence(ToxAVCall *call)
+{
+    if (!h264_bw_is_used(call))
+    {
+        return;
+    }
+
+    const uint64_t now_ms = current_time_monotonic(call->av->toxav_mono_time);
+    const uint64_t frame_gap_ms = now_ms - call->h264_bw_last_frame_ts;
+    call->h264_bw_last_frame_ts = now_ms;
+
+    if (frame_gap_ms > 300)
+    {
+        // we did not send video for some time, so there was nothing to report. start to wait again
+        call->h264_bw_last_report_ts = now_ms;
+        return;
+    }
+
+    if ((call->h264_bw_last_clean_report_ts == 0)
+            || ((now_ms - call->h264_bw_last_clean_report_ts) > H264_BW_SILENCE_ARMED_MS))
+    {
+        // only a receiver that sends reports all the time can be "silent"
+        return;
+    }
+
+    // at a low frame rate the reports come less often
+    uint64_t silence_limit_ms = H264_BW_SILENCE_BASE_MS + (3 * frame_gap_ms);
+
+    if (now_ms < call->h264_bw_silence_extra_until_ts)
+    {
+        // reports got lost on the way a short time ago
+        silence_limit_ms = silence_limit_ms + H264_BW_SILENCE_EXTRA_MS;
+    }
+
+    if ((now_ms - call->h264_bw_last_report_ts) <= silence_limit_ms)
+    {
+        return;
+    }
+
+    if ((now_ms - call->h264_bw_last_silence_ts) <= H264_BW_SILENCE_REPEAT_MS)
+    {
+        return;
+    }
+
+    call->h264_bw_last_silence_ts = now_ms;
+    call->h264_bw_silence_count++;
+
+    if (!call->h264_bw_draining)
+    {
+        // remember the values, in case this turns out to be a false alarm
+        call->h264_bw_saved_rate = call->video_bit_rate;
+        call->h264_bw_saved_working_rate = call->h264_bw_working_rate;
+        call->h264_bw_saved_hold_ms = call->h264_bw_hold_ms;
+        call->h264_bw_saved_last_drain_ts = call->h264_bw_last_drain_ts;
+        call->h264_bw_saved_memory_ts = call->h264_bw_memory_ts;
+        call->h264_bw_silence_started_drain = true;
+        h264_bw_start_drain(call, now_ms, (call->video_bit_rate * 7) / 10);
+    }
+    else
+    {
+        call->h264_bw_silence_started_drain = false;
+        h264_bw_drain_more(call, now_ms);
+    }
+}
+
 void callback_bwc(BWController *bwc, uint32_t friend_number, float loss, void *user_data)
 {
     if (!user_data)
@@ -81565,6 +82263,14 @@ void callback_bwc(BWController *bwc, uint32_t friend_number, float loss, void *u
 
     pthread_mutex_lock(call->toxav_call_mutex);
     if (call->active == 0) {
+        pthread_mutex_unlock(call->toxav_call_mutex);
+        return;
+    }
+
+    if (h264_bw_is_used(call))
+    {
+        // HINT: H264 has its own bandwidth control. it only needs this mutex, so no report gets lost
+        h264_bw_on_report(call, loss);
         pthread_mutex_unlock(call->toxav_call_mutex);
         return;
     }
@@ -84002,6 +84708,99 @@ int video_send_custom_lossless_packet(Tox *tox, int32_t friendnumber, const uint
     return -1;
 }
 
+/*
+ * Calculate how long the network queue is, from 1 complete incoming H264 frame.
+ * The result is saved in vc->queue_delay_level
+ *
+ * now_ms: our clock, when the frame arrived
+ * frame_record_timestamp: clock of the sender, when the frame was recorded
+ */
+static void video_queue_delay_update(VCSession *vc, uint64_t now_ms, uint32_t frame_record_timestamp)
+{
+    // the 2 clocks are from different computers. we do not know which of them has the higher value,
+    // so this difference can be any number from 0 to 2^32 - 1. only changes of it have a meaning
+    const uint32_t clock_difference = (uint32_t)now_ms - frame_record_timestamp;
+
+    if (vc->queue_delay_window_start_ts == 0)
+    {
+        // first frame of this call
+        vc->queue_delay_first_clock_difference = clock_difference;
+        vc->queue_delay_base_current = INT32_MAX;
+        vc->queue_delay_base_previous = INT32_MAX;
+        vc->queue_delay_window_start_ts = now_ms;
+    }
+
+    // how much the clock difference changed since the first frame of this call.
+    // this is a small number around 0, whichever of the 2 clocks has the higher value
+    const int32_t delay = (int32_t)(clock_difference - vc->queue_delay_first_clock_difference);
+
+    if ((now_ms - vc->queue_delay_window_start_ts) > VIDEO_QUEUE_DELAY_BASE_WINDOW_MS)
+    {
+        // start a new time window, and keep the old one
+        vc->queue_delay_base_previous = vc->queue_delay_base_current;
+        vc->queue_delay_base_current = INT32_MAX;
+        vc->queue_delay_window_start_ts = now_ms;
+    }
+
+    if (delay < vc->queue_delay_base_current)
+    {
+        vc->queue_delay_base_current = delay;
+    }
+
+    // the fastest frame of both time windows means "no queue"
+    int32_t base = vc->queue_delay_base_current;
+
+    if (vc->queue_delay_base_previous < base)
+    {
+        base = vc->queue_delay_base_previous;
+    }
+
+    vc->queue_delay_last[vc->queue_delay_last_index] = delay - base;
+    vc->queue_delay_last_index = (vc->queue_delay_last_index + 1) % 3;
+
+    // use the smallest value of the last 3 frames, so that 1 slow frame alone does nothing
+    int32_t queue_delay = vc->queue_delay_last[0];
+
+    for (int i = 1; i < 3; i++)
+    {
+        if (vc->queue_delay_last[i] < queue_delay)
+        {
+            queue_delay = vc->queue_delay_last[i];
+        }
+    }
+
+    if (queue_delay > VIDEO_QUEUE_DELAY_HARD_MS)
+    {
+        vc->queue_delay_level = 2;
+    }
+    else if (queue_delay > VIDEO_QUEUE_DELAY_SOFT_MS)
+    {
+        vc->queue_delay_level = 1;
+    }
+    else
+    {
+        vc->queue_delay_level = 0;
+    }
+
+    vc->queue_delay_level_ts = now_ms;
+}
+
+/*
+ * return the current queue delay level: 0 = no queue, 1 = queue starts to grow, 2 = queue is long
+ */
+static int32_t video_queue_delay_level_get(VCSession *vc)
+{
+    const uint64_t now_ms = current_time_monotonic(vc->av->toxav_mono_time);
+
+    if ((now_ms - vc->queue_delay_level_ts) > VIDEO_QUEUE_DELAY_VALID_MS)
+    {
+        // too old, we do not know the queue delay now
+        return 0;
+    }
+
+    return vc->queue_delay_level;
+}
+
 VCSession *vc_new(Mono_Time *mono_time, const Logger *log, ToxAV *av, uint32_t friend_number,
                   toxav_video_receive_frame_cb *cb, void *cb_data)
 {
@@ -84063,7 +84862,7 @@ VCSession *vc_new(Mono_Time *mono_time, const Logger *log, ToxAV *av, uint32_t f
     vc->timestamp_difference_to_sender__for_video = 0;
     vc->timestamp_difference_adjustment = -450;
     vc->video_received_first_frame = 0;
-    vc->tsb_range_ms = 90; // video frames played with have this much jitter (in ms) to the time they should be played
+    vc->tsb_range_ms = VIDEO_LATE_PLAY_ALL_MS; // video frames played with have this much jitter (in ms) to the time they should be played
     vc->startup_video_timespan = 8000;
     vc->incoming_video_bitrate_last_changed = 0;
     vc->network_round_trip_time_last_cb_ts = 0;
@@ -84104,6 +84903,9 @@ VCSession *vc_new(Mono_Time *mono_time, const Logger *log, ToxAV *av, uint32_t f
     // set h264 callback
     vc->vcb_h264 = av->vcb_h264;
     vc->vcb_h264_user_data = av->vcb_h264_user_data;
+
+    vc->vcb_h264_pts = av->vcb_h264_pts;
+    vc->vcb_h264_pts_user_data = av->vcb_h264_pts_user_data;
 
     // set pts callback
     vc->vcb_pts = av->vcb_pts;
@@ -84240,6 +85042,29 @@ void video_switch_decoder(VCSession *vc, TOXAV_ENCODER_CODEC_USED_VALUE decoder_
 
         }
     }
+}
+
+/* ask the sender for a keyframe, but not more often than VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF */
+static void video_request_keyframe_limited(Tox *tox, VCSession *vc)
+{
+    const uint32_t now_ms_32 = (uint32_t)current_time_monotonic(vc->av->toxav_mono_time);
+
+    if ((now_ms_32 - vc->last_requested_keyframe_ts) <= VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF)
+    {
+        // HINT: we asked a moment ago, so do not ask again yet
+        return;
+    }
+
+    uint8_t keyframe_request[2];
+    keyframe_request[0] = PACKET_TOXAV_COMM_CHANNEL;
+    keyframe_request[1] = PACKET_TOXAV_COMM_CHANNEL_REQUEST_KEYFRAME;
+
+    if (video_send_custom_lossless_packet(tox, vc->friend_number, keyframe_request, 2) != 0)
+    {
+        LOGGER_API_WARNING(tox, "could not send keyframe request");
+    }
+
+    vc->last_requested_keyframe_ts = now_ms_32;
 }
 
 /* --- VIDEO DECODING happens here --- */
@@ -84422,7 +85247,7 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
         (vc->video_received_first_frame == 0) ||
         (vc->has_rountrip_time_ms == 0) ||
         (
-            (video_frame_diff > 1000) && (video_frame_diff < 10000))
+            (video_frame_diff > VIDEO_LATE_PLAY_ALL_MS) && (video_frame_diff < 10000))
         )
     {
         tsb_range_ms_used = UINT32_MAX;
@@ -84596,6 +85421,20 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
             vc->video_incoming_frame_orientation = TOXAV_CLIENT_INPUT_VIDEO_ORIENTATION_270;
         }
 
+        // HINT: tell the sender about a growing network queue, by adding lost bytes to the report
+        const int32_t queue_delay_level = video_queue_delay_level_get(vc);
+
+        if (queue_delay_level == 1)
+        {
+            // lost = 1/3 of received --> the sender sees about 25% loss
+            bwc_add_lost_v3(bwc, (header_v3_0->data_length_full / 3), true);
+        }
+        else if (queue_delay_level == 2)
+        {
+            // lost = received --> the sender sees about 50% loss
+            bwc_add_lost_v3(bwc, header_v3_0->data_length_full, true);
+        }
+
         bwc_add_recv(bwc, header_v3_0->data_length_full);
 
         if ((int32_t)header_v3_0->sequnum < (int32_t)vc->last_seen_fragment_seqnum) {
@@ -84631,6 +85470,13 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
                                            (int32_t)(vc->last_seen_fragment_seqnum + 1);
 
             LOGGER_API_DEBUG(tox, "missing some video frames: missing count=%d", (int)missing_frames_count);
+
+            // HINT: after a missing frame the H264 decoder shows nothing until the next keyframe.
+            //       so ask the sender for a keyframe now, but only once per second
+            if (missing_frames_count > 0)
+            {
+                video_request_keyframe_limited(tox, vc);
+            }
 
 #define NORMAL_MISSING_FRAME_COUNT_TOLERANCE 1
 #define WHEN_SKIPPING_MISSING_FRAME_COUNT_TOLERANCE 2
@@ -84706,6 +85552,13 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
                          (int)header_v3->received_length_full,
                          (int)full_data_len,
                          (double)percent_lost);
+
+            // HINT: a frame with missing parts breaks the picture of the H264 and H265
+            //       decoder until the next keyframe, so ask the sender for one
+            if ((h264_encoded_video_frame == 1) || (h265_encoded_video_frame == 1))
+            {
+                video_request_keyframe_limited(tox, vc);
+            }
         }
 
 
@@ -84806,6 +85659,12 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
         return ret_value;
     } else {
         // no frame data available
+        if (video_queue_delay_level_get(vc) == 2)
+        {
+            // HINT: the queue is long and nothing can be played. the sender must know that now
+            bwc_add_lost_v3(bwc, 1000, true);
+        }
+
         if (removed_entries > 0) {
             LOGGER_API_WARNING(tox, "no frame read, but removed entries=%d", (int)removed_entries);
         }
@@ -84892,6 +85751,14 @@ int vc_queue_message(Mono_Time *mono_time, void *vcp, struct RTPMessage *msg)
     if ((header->flags & RTP_LARGE_FRAME) && header->pt == RTP_TYPE_VIDEO % 128) {
 
         vc->last_incoming_frame_ts = header_v3->frame_record_timestamp;
+
+        // HINT: only complete H264 frames with a real record timestamp can be used to measure the queue
+        if ((header->received_length_full == header->data_length_full)
+                && ((header->flags & RTP_ENCODER_HAS_RECORD_TIMESTAMP) != 0)
+                && ((header->flags & (RTP_ENCODER_IS_H264 | RTP_ENCODER_IS_H265)) != 0))
+        {
+            video_queue_delay_update(vc, current_time_monotonic(mono_time), (uint32_t)header->frame_record_timestamp);
+        }
 
         // give COMM data to client -------
         if ((vc->network_round_trip_time_last_cb_ts + 2000) < current_time_monotonic(mono_time)) {
@@ -86437,6 +87304,19 @@ void decode_frame_h264(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_
         return;
     }
 
+    if (vc->vcb_h264_pts != NULL) {
+        uint64_t pts_h264_for_client = 0;
+        if (header_v3->frame_record_timestamp > 0) {
+            pts_h264_for_client = header_v3->frame_record_timestamp;
+        }
+
+        // call callback function to give H264 buffer directly to the client
+        vc->vcb_h264_pts(vc->av, vc->friend_number, p->data, full_data_len, vc->vcb_h264_pts_user_data, pts_h264_for_client);
+
+        free(p);
+        p = NULL;
+        return;
+    }
 
     if (vc->vcb_h264 != NULL) {
         // call callback function to give H264 buffer directly to the client
@@ -87009,14 +87889,22 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
 
     param->sourceWidth = vc->h265_enc_width;
     param->sourceHeight = vc->h265_enc_height;
-    param->fpsNum = 20;
+    if (vc->h265_enc_fps < 1)
+    {
+        vc->h265_enc_fps = 20;
+    }
+
+    // HINT: x265 uses this to calculate how many bits one frame may use
+    param->fpsNum = vc->h265_enc_fps;
     param->fpsDenom = 1;
     param->internalCsp = X265_CSP_I420;
     param->bframes = 0;
     param->bRepeatHeaders = 1;
     param->bAnnexB = 1;
     param->keyframeMax = 60; // every n-th frame is an I-frame
-    param->bIntraRefresh = 1;
+    // HINT: intra refresh never sends an IDR frame after the first one, so
+    //       a decoder that lost one frame can not recover. use real IDR frames.
+    param->bIntraRefresh = 0;
 
 
     // x265_param_parse(param, "fps", "20");
@@ -87033,7 +87921,15 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
     // x265_param_parse(param, "log-level", "debug");
 
     // printf("vc_init_encoder_h265:vc->h264_enc_bitrate = %d\n", (int)vc->h264_enc_bitrate);
-    uint32_t bit_rate_override = 800 * 1000;
+    // HINT: use the bitrate that the caller asked for (it was fixed to 800 kbit/s before)
+    uint32_t bit_rate_override = bit_rate;
+
+    if (bit_rate_override < 1000)
+    {
+        // HINT: x265 can not work with 0 kbit/s, so fall back to the default
+        bit_rate_override = VIDEO_BITRATE_INITIAL_VALUE_H264 * 1000;
+    }
+
     vc->h264_enc_bitrate = bit_rate_override;
     //******// param->bitrate = 
 
@@ -87053,7 +87949,8 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
         m_param->rc.bStrictCbr = 0;
     }
     */
-    // param->rc.rateControlMode = X265_RC_ABR;
+    // HINT: without this x265 stays in CRF mode and ignores the bitrate above
+    param->rc.rateControlMode = X265_RC_ABR;
     // param->rc.bStrictCbr = 1;
 
     // Range of values: an integer from 0 to 51
@@ -87076,6 +87973,12 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
 
     vc->h265_encoder = x265_encoder_open(param);
     // LOGGER_API_WARNING(vc->av->tox, "H265 encoder:h265_encoder=%p", (void *)vc->h265_encoder);
+
+    if (vc->h265_encoder == NULL)
+    {
+        // HINT: vc->av may be NULL here, so we can not use LOGGER_API_WARNING
+        printf("vc_init_encoder_h265: x265_encoder_open failed\n");
+    }
 
     x265_param_free(param);
     // LOGGER_API_WARNING(vc->av->tox, "H265 encoder:h265_encoder:ready");
@@ -87179,6 +88082,9 @@ static void vc_kill_encoder_h265(VCSession *vc)
 }
 #endif
 
+// the H265 encoder is only opened again, if the bitrate changed by at least this many percent
+#define H265_MIN_BITRATE_CHANGE_PERCENT 15
+
 int vc_reconfigure_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
                                 uint16_t width, uint16_t height,
                                 int16_t kf_max_dist)
@@ -87201,17 +88107,20 @@ int vc_reconfigure_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
             (vc->h264_enc_bitrate != bit_rate))
     {
         // HINT: just bitrate has changed
-        // LOGGER_API_WARNING(vc->av->tox, "vc_reconfigure_encoder_h265:1:bit_rate = %d vc->h264_enc_bitrate = %d", (int)bit_rate, (int)vc->h264_enc_bitrate);
-        x265_param *param = x265_param_alloc();
-        x265_encoder_parameters(vc->h265_encoder, param);
+        // HINT: x265_encoder_reconfig() returned OK here, but the real bitrate did not
+        //       change. so the encoder is opened again (this also sends an IDR frame).
+        //       small changes are skipped, to not send an IDR frame all the time.
+        uint32_t old_rate = vc->h264_enc_bitrate;
+        uint32_t rate_diff = (bit_rate > old_rate) ? (bit_rate - old_rate) : (old_rate - bit_rate);
 
-        param->rc.bitrate = (int)(bit_rate / 1000);
-        param->rc.vbvBufferSize = 50 + (((int)(bit_rate / 1000)) * VIDEO_BUF_FACTOR_H264);
-        param->rc.vbvMaxBitrate = ((int)(bit_rate / 1000)) - 1;
+        if (((uint64_t)rate_diff * 100) < ((uint64_t)old_rate * H265_MIN_BITRATE_CHANGE_PERCENT))
+        {
+            // HINT: return early, so the old bitrate is kept and small changes add up
+            return 0;
+        }
 
-        int res = x265_encoder_reconfig(vc->h265_encoder, param);
-        // printf("x265 [****] x265_encoder_reconfig:res=%d bitrate=%d\n", (int)res, (int)(bit_rate / 1000));
-        x265_param_free(param);
+        vc_kill_encoder_h265(vc);
+        vc_init_encoder_h265(log, vc, bit_rate, width, height);
     }
     else
     {
@@ -87471,6 +88380,87 @@ void decode_frame_h265(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_
 }
 
 #ifdef HAVE_H265_ENCODER
+#define H265_FPS_MIN 5
+#define H265_FPS_MAX 60
+#define H265_FPS_MIN_FRAMES 20 // measure this many frames before we trust the result
+#define H265_FPS_MIN_CHANGE_PERCENT 25 // open the encoder again only for bigger changes
+#define H265_FPS_MIN_REOPEN_INTERVAL_MS 3000
+
+/* measure how fast the client sends frames. if that is not the fps that x265
+ * was told, open the encoder again with the real fps. (x265 needs the fps to
+ * calculate the bits per frame, so a wrong fps gives a wrong bitrate) */
+static void h265_adapt_fps(ToxAV *av, VCSession *vc)
+{
+    const uint64_t now = current_time_monotonic(av->toxav_mono_time);
+    const uint64_t last_frame_ts = vc->h265_fps_last_frame_ts;
+    vc->h265_fps_last_frame_ts = now;
+
+    if (last_frame_ts == 0)
+    {
+        // HINT: this is the first frame, so there is no time between frames yet
+        return;
+    }
+
+    const uint64_t gap_ms = now - last_frame_ts;
+
+    if ((gap_ms == 0) || (gap_ms > 1000))
+    {
+        // HINT: the client paused or the clock did not move. do not use this gap
+        return;
+    }
+
+    if (vc->h265_fps_frames_counted == 0)
+    {
+        vc->h265_fps_interval_ms = (float)gap_ms;
+    }
+    else
+    {
+        // HINT: smooth the value, so that one slow frame does not change much
+        vc->h265_fps_interval_ms = (vc->h265_fps_interval_ms * 0.9f) + ((float)gap_ms * 0.1f);
+    }
+
+    vc->h265_fps_frames_counted++;
+
+    if (vc->h265_fps_frames_counted < H265_FPS_MIN_FRAMES)
+    {
+        return;
+    }
+
+    int measured_fps = (int)((1000.0f / vc->h265_fps_interval_ms) + 0.5f);
+
+    if (measured_fps < H265_FPS_MIN)
+    {
+        measured_fps = H265_FPS_MIN;
+    }
+
+    if (measured_fps > H265_FPS_MAX)
+    {
+        measured_fps = H265_FPS_MAX;
+    }
+
+    const int fps_diff = (measured_fps > vc->h265_enc_fps) ? (measured_fps - vc->h265_enc_fps) : (vc->h265_enc_fps - measured_fps);
+
+    if ((fps_diff * 100) < (vc->h265_enc_fps * H265_FPS_MIN_CHANGE_PERCENT))
+    {
+        // HINT: close enough to the fps that x265 knows
+        return;
+    }
+
+    if ((now - vc->h265_fps_last_change_ts) < H265_FPS_MIN_REOPEN_INTERVAL_MS)
+    {
+        return;
+    }
+
+    // HINT: opening the encoder again also sends an IDR frame
+    vc_kill_encoder_h265(vc);
+    vc->h265_enc_fps = measured_fps;
+    vc_init_encoder_h265(nullptr, vc, vc->h264_enc_bitrate, (uint16_t)vc->h265_enc_width, (uint16_t)vc->h265_enc_height);
+    vc->h265_fps_last_change_ts = now;
+    vc->h265_fps_frames_counted = 0;
+}
+#endif
+
+#ifdef HAVE_H265_ENCODER
 uint32_t encode_frame_h265(ToxAV *av, uint32_t friend_number, uint16_t width, uint16_t height,
                            const uint8_t *y,
                            const uint8_t *u, const uint8_t *v, ToxAVCall *call,
@@ -87484,14 +88474,40 @@ uint32_t encode_frame_h265(ToxAV *av, uint32_t friend_number, uint16_t width, ui
 
     LOGGER_API_DEBUG(av->tox, "encode_frame_h265:start");
 
+    h265_adapt_fps(av, call->video);
+
+    if (call->video->h265_encoder == NULL)
+    {
+        LOGGER_API_WARNING(av->tox, "X265:encoder is not open");
+        return 1;
+    }
+
     call->video->h265_in_pic->pts = (int64_t)(*video_frame_record_timestamp);
     LOGGER_API_DEBUG(av->tox, "X265:in_ts:%lu", (*video_frame_record_timestamp));
 
+    // HINT: the caller sets VPX_EFLAG_FORCE_KF when the friend asked for a
+    //       keyframe (or when the last keyframe is too old). x265 needs the
+    //       slice type to be set again for every single frame.
+    if ((vpx_encode_flags & VPX_EFLAG_FORCE_KF) > 0)
+    {
+        call->video->h265_in_pic->sliceType = X265_TYPE_IDR;
+        call->video->last_sent_keyframe_ts = current_time_monotonic(av->toxav_mono_time);
+    }
+    else
+    {
+        call->video->h265_in_pic->sliceType = X265_TYPE_AUTO;
+    }
 
     memcpy(call->video->h265_in_pic->planes[0], y, (width * height));
     memcpy(call->video->h265_in_pic->planes[1], u, (width / 2) * (height / 2));
     memcpy(call->video->h265_in_pic->planes[2], v, (width / 2) * (height / 2));
-    x265_encoder_encode(call->video->h265_encoder, h265_nals, &i_nal, call->video->h265_in_pic, call->video->h265_out_pic);
+    int encode_result = x265_encoder_encode(call->video->h265_encoder, h265_nals, &i_nal, call->video->h265_in_pic, call->video->h265_out_pic);
+
+    if (encode_result < 0)
+    {
+        LOGGER_API_WARNING(av->tox, "X265:x265_encoder_encode failed: %d", encode_result);
+        return 1;
+    }
 
     *video_frame_record_timestamp = (uint64_t)call->video->h265_out_pic->pts;
     LOGGER_API_DEBUG(av->tox, "X265:out_ts:%lu", (*video_frame_record_timestamp));
