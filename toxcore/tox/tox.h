@@ -3912,11 +3912,14 @@ typedef enum Tox_Err_Group_Join {
 
 
 /**
- * Joins a group chat with specified Chat ID.
+ * Joins a group chat with specified Chat ID or reconnects to an existing group.
  *
  * This function creates a new group chat object, adds it to the chats array, and sends
  * a DHT announcement to find peers in the group associated with chat_id. Once a peer has been
  * found a join attempt will be initiated.
+ *
+ * If a group with the specified Chat ID already exists, this function will attempt
+ * to reconnect to the group and return its group number.
  *
  * @param chat_id The Chat ID of the group you wish to join. This must be TOX_GROUP_CHAT_ID_SIZE bytes.
  * @param password The password required to join the group. Set to NULL if no password is required.
@@ -4011,6 +4014,8 @@ typedef enum Tox_Err_Group_Reconnect {
  * @param group_number The group number of the group we wish to reconnect to.
  *
  * @return true on success.
+ *
+ * @deprecated Use `tox_group_join` instead.
  */
 bool tox_group_reconnect(Tox *tox, uint32_t group_number, Tox_Err_Group_Reconnect *error);
 
