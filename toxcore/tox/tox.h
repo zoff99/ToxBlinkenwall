@@ -292,7 +292,7 @@ uint32_t tox_max_status_message_length(void);
  *
  * @deprecated The macro will be removed in 0.3.0. Use the function instead.
  */
-#define TOX_MAX_FRIEND_REQUEST_LENGTH  1016
+#define TOX_MAX_FRIEND_REQUEST_LENGTH  921
 
 uint32_t tox_max_friend_request_length(void);
 
@@ -616,6 +616,10 @@ struct Tox_Options {
 
     /**
      * Pass communications through a proxy.
+     *
+     * If this is set, `tox_bootstrap` and `tox_add_tcp_relay` only take IP
+     * addresses. We can't look up names through the proxy, and the DNS server
+     * would see them otherwise.
      */
     Tox_Proxy_Type proxy_type;
 
@@ -3050,6 +3054,11 @@ typedef enum Tox_Err_Conference_Join {
      */
     TOX_ERR_CONFERENCE_JOIN_FAIL_SEND,
 
+    /**
+     * The cookie passed was NULL.
+     */
+    TOX_ERR_CONFERENCE_JOIN_NULL,
+
 } Tox_Err_Conference_Join;
 
 
@@ -5295,12 +5304,19 @@ typedef enum Tox_Err_Group_Invite_Accept {
      */
     TOX_ERR_GROUP_INVITE_ACCEPT_FAIL_SEND,
 
+    /**
+     * Invite data or name is NULL.
+     */
+    TOX_ERR_GROUP_INVITE_ACCEPT_NULL,
+
 } Tox_Err_Group_Invite_Accept;
 
 
 /**
  * Accept an invite to a group chat that the client previously received from a friend. The invite
  * is only valid while the inviter is present in the group.
+ * If we're already in the group, this returns its group number. If we aren't
+ * connected to anyone there, it also tries to connect to the inviter.
  *
  * @param invite_data The invite data received from the `group_invite` event.
  * @param length The length of the invite data.
